@@ -1,0 +1,322 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createBridgeServer } from '../index.mjs';
+
+function createMockHarness() {
+  const workspaces = new Map();
+  const sessions = new Map();
+  const agents = new Map();
+  const globalDefaultModel = { provider: 'default-provider', model: 'default-model', reasoningEffort: 'medium' };
+  let sessionCounter = 0;
+  let workspaceCounter = 0;
+  const jobsState = new Map();
+
+  function makeAgent(sessionId, cwd, agentPreset) {
+    const events = [];
+    let currentModel = { ...globalDefaultModel };
+    let permissionPreset = null;
+    return {
+      id: sessionId,
+      status: 'idle',
+      inbox: { nextTurn: [], nextStep: [] },
+      model: {
+        current: () => ({ ...currentModel }),
+        select: (sel) => {
+          currentModel = { ...sel };
+        },
+      },
+      session: {
+        id: sessionId,
+        header: { id: sessionId, cwd, agentPreset, title: null },
+        get seq() {
+          return events.length;
+        },
+        eventAt: (seq) => events[seq],
+        pushEvent: (ev) => {
+          const entry = { seq: events.length, time: new Date().toISOString(), ...ev };
+          events.push(entry);
+          return entry;
+        },
+        setPermissionPreset: (p) => {
+          permissionPreset = p;
+        },
+        getPermissionPreset: () => permissionPreset,
+      },
+      followupCalls: 0,
+      followup(msg) {
+        this.followupCalls += 1;
+        this.session.pushEvent({ type: 'user/message', data: { message: msg } });
+      },
+      abort() {
+        this.status = 'idle';
+      },
+    };
+  }
+
+  let customWaitHandler = null;
+  let customSubagentHandler = null;
+
+  return {
+    workspaceRegistry: {
+      archivedSessionIds: [],
+      async create(dirPath) {
+        for (const ws of workspaces.values()) {
+          if (ws.path === dirPath) return ws;
+        }
+        const ws = { id: `ws-${++workspaceCounter}`, path: dirPath };
+        workspaces.set(ws.id, ws);
+        return ws;
+      },
+    },
+    agents: {
+      get: (id) => agents.get(id),
+      list: () => [...agents.values()],
+    },
+    sessions: {
+      flushed: [],
+      async flush(session) {
+        this.flushed.push(session.id);
+      },
+    },
+    llm: {
+      async resolveCallConfig(sel) {
+        if (sel.provider === 'invalid') throw new Error('Unknown provider');
+        return sel;
+      },
+    },
+    sessionController: {
+      selectModelCalls: 0,
+      promptCalls: 0,
+      cancelled: [],
+      async list() {
+        return {
+          items: [...sessions.values()].map((a) => ({
+            sessionId: a.id,
+            cwd: a.session.header.cwd,
+            title: a.session.header.title,
+            agentPreset: a.session.header.agentPreset,
+          })),
+        };
+      },
+      async create({ workspaceId, agentPreset }) {
+        const ws = workspaces.get(workspaceId);
+        const sessionId = `session-${++sessionCounter}`;
+        const agent = makeAgent(sessionId, ws.path, agentPreset ?? 'active-default-preset');
+        sessions.set(sessionId, agent);
+        agents.set(sessionId, agent);
+        return { sessionId, agentPreset: agent.session.header.agentPreset };
+      },
+      async resolveAgent(sessionId) {
+        const agent = agents.get(sessionId);
+        if (!agent) return { error: { code: 'session/not-found', message: `session "${sessionId}" not found` } };
+        return { agent };
+      },
+      async selectModel() {
+        this.selectModelCalls += 1;
+        throw new Error('selectModel must NOT be called');
+      },
+      async prompt() {
+        this.promptCalls += 1;
+        throw new Error('sessionController.prompt must NOT be called');
+      },
+      async wait(req, signal) {
+        if (customWaitHandler) return await customWaitHandler(req, signal);
+        const agent = agents.get(req.sessionId);
+        return {
+          reason: 'idle',
+          state: { cursor: (agent?.session.seq ?? 0) - 1, pendingInput: [] },
+          output: { messages: [] },
+        };
+      },
+      async cancel({ sessionId }) {
+        this.cancelled.push(sessionId);
+        return { cancelled: true };
+      },
+    },
+    get(serviceName) {
+      if (serviceName === 'agentPresets') return { presetForSession: (s) => s.header.agentPreset };
+      if (serviceName === 'permissionPresets') {
+        return {
+          resolve: (p) => p,
+          set: (s, p) => s.setPermissionPreset(p),
+        };
+      }
+      if (serviceName === 'sessionTitle') {
+        return {
+          rename: (s, t) => {
+            s.header.title = t;
+            return { title: t, eventSeq: 0 };
+          },
+        };
+      }
+      if (serviceName === 'jobs') return { list: (id) => jobsState.get(id) ?? [] };
+      if (serviceName === 'subagents') {
+        return {
+          waitForTreeWork: async (agent) => (customSubagentHandler ? await customSubagentHandler(agent) : false),
+        };
+      }
+      return undefined;
+    },
+    setWaitHandler(fn) {
+      customWaitHandler = fn;
+    },
+    setSubagentHandler(fn) {
+      customSubagentHandler = fn;
+    },
+    setJobs(sessionId, list) {
+      jobsState.set(sessionId, list);
+    },
+    getGlobalDefaultModel: () => ({ ...globalDefaultModel }),
+  };
+}
+
+async function reqJson(url, token, method, path, body) {
+  const res = await fetch(`${url}${path}`, {
+    method,
+    headers: {
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+    },
+    body: body !== undefined ? JSON.stringify(body) : undefined,
+  });
+  return { status: res.status, json: await res.json() };
+}
+
+test('bridge handles auth, default preset/model, explicit pinning without mutating global default, and reuse', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'antigravity-dsh-bridge-'));
+  const repoA = join(tempRoot, 'repo-a');
+  const repoB = join(tempRoot, 'repo-b');
+  const endpointPath = join(tempRoot, 'state', 'endpoint.json');
+  mkdirSync(repoA, { recursive: true });
+  mkdirSync(repoB, { recursive: true });
+
+  const ctx = createMockHarness();
+  const bridge = await createBridgeServer(ctx, { endpointPath, settleMs: 20, pollSliceMs: 25 });
+
+  try {
+    const unauth = await reqJson(bridge.endpoint.url, null, 'GET', '/health');
+    assert.equal(unauth.status, 401);
+
+    // Default start uses DSH active preset & default model when omitted
+    const startDefault = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repoA,
+      prompt: 'Review default',
+    });
+    assert.equal(startDefault.status, 200);
+    assert.equal(startDefault.json.preset, 'active-default-preset');
+    assert.deepEqual(startDefault.json.model, ctx.getGlobalDefaultModel());
+
+    // Explicit preset + model + reasoningEffort overrides per-session only
+    const startPinned = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repoA,
+      prompt: 'Review pinned',
+      preset: 'deep-ptc',
+      provider: 'custom-gw',
+      model: 'custom-model',
+      reasoningEffort: 'xhigh',
+    });
+    assert.equal(startPinned.status, 200);
+    assert.equal(startPinned.json.preset, 'deep-ptc');
+    assert.deepEqual(startPinned.json.model, { provider: 'custom-gw', model: 'custom-model', reasoningEffort: 'xhigh' });
+    assert.equal(ctx.sessionController.selectModelCalls, 0);
+    assert.equal(ctx.sessionController.promptCalls, 0);
+    assert.deepEqual(ctx.getGlobalDefaultModel(), {
+      provider: 'default-provider',
+      model: 'default-model',
+      reasoningEffort: 'medium',
+    });
+
+    // Reuse & cwd mismatch
+    const reuse = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repoA,
+      sessionId: startPinned.json.sessionId,
+      prompt: 'Followup',
+    });
+    assert.equal(reuse.status, 200);
+    assert.equal(reuse.json.reused, true);
+
+    const mismatch = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repoB,
+      sessionId: startPinned.json.sessionId,
+      prompt: 'Wrong repo',
+    });
+    assert.equal(mismatch.status, 409);
+  } finally {
+    await bridge.close();
+  }
+
+  assert.equal(existsSync(endpointPath), false);
+  const ctx2 = createMockHarness();
+  const bridge2 = await createBridgeServer(ctx2, { endpointPath, settleMs: 20 });
+  writeFileSync(endpointPath, JSON.stringify({ pid: process.pid + 1, token: 'other' }));
+  await bridge2.close();
+  assert.equal(existsSync(endpointPath), true);
+  rmSync(tempRoot, { recursive: true, force: true });
+});
+
+test('bridge wait waits through subagents and background jobs and supports input_required', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'antigravity-dsh-wait-'));
+  const repo = join(tempRoot, 'repo');
+  const endpointPath = join(tempRoot, 'endpoint.json');
+  mkdirSync(repo, { recursive: true });
+
+  const ctx = createMockHarness();
+  const bridge = await createBridgeServer(ctx, { endpointPath, settleMs: 20, pollSliceMs: 25 });
+
+  try {
+    const start = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Deep review',
+    });
+    const sid = start.json.sessionId;
+    const afterSeq = start.json.afterSeq;
+    const agent = ctx.agents.get(sid);
+
+    let subagentPasses = 0;
+    ctx.setJobs(sid, [{ id: 'job-1', status: 'running', command: 'npm test' }]);
+    ctx.setSubagentHandler(async (ag) => {
+      subagentPasses += 1;
+      if (subagentPasses === 1) {
+        setTimeout(() => {
+          ctx.setJobs(sid, []);
+          ag.session.pushEvent({
+            type: 'assistant/message',
+            data: { message: { content: [{ type: 'text', text: 'Reviewed and merged.' }] } },
+          });
+          ag.session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+        }, 40);
+        return true;
+      }
+      return false;
+    });
+
+    const waitDone = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: sid,
+      afterSeq,
+      timeoutMs: 5000,
+    });
+    assert.equal(waitDone.status, 200);
+    assert.equal(waitDone.json.status, 'completed');
+    assert.equal(waitDone.json.finalText, 'Reviewed and merged.');
+
+    ctx.setSubagentHandler(null);
+    ctx.setWaitHandler(async () => ({
+      reason: 'input-required',
+      state: { cursor: agent.session.seq - 1, pendingInput: [{ id: 'q-1', kind: 'question' }] },
+      output: { messages: [] },
+    }));
+    const waitInput = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: sid,
+      afterSeq,
+      timeoutMs: 5000,
+    });
+    assert.equal(waitInput.json.status, 'input_required');
+  } finally {
+    await bridge.close();
+  }
+
+  rmSync(tempRoot, { recursive: true, force: true });
+});

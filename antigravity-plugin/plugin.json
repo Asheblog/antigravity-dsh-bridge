@@ -1,0 +1,11 @@
+{
+  "name": "dsh-code-review",
+  "displayName": "DSH Code Review",
+  "version": "0.2.0",
+  "description": "On-demand MCP integration & global coding-completion rule to run DeepSeek Harness Desktop code review, fix, main-branch merge, and push—with automatic DSH discovery & launch.",
+  "suggestedPrompts": [
+    "提交当前分支改动并调用 DSH 进行代码评审、修复并合并推送主分支",
+    "在同一个 DSH 会话上下文中继续进行二次代码复审并检查修复结果",
+    "检查 DeepSeek Harness 安装路径、桥接服务状态与当前工作区的评审会话"
+  ]
+}

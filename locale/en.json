@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Antigravity DSH Bridge (Requires Antigravity MCP)",
+    "description": "[Note: Installing inside DSH alone has no effect] Host-side local authenticated HTTP bridge for Antigravity automated code review. You must also install the companion Antigravity MCP plugin — visit https://github.com/Asheblog/antigravity-dsh-bridge for the one-prompt setup."
+  }
+}

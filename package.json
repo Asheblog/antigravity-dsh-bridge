@@ -1,0 +1,51 @@
+{
+  "name": "antigravity-dsh-bridge",
+  "version": "0.2.0",
+  "description": "Local authenticated HTTP bridge inside DeepSeek Harness Desktop for Antigravity MCP automated code review. Note: installing inside DSH alone has no effect; you must also install the companion Antigravity MCP plugin (see GitHub README for one-prompt setup).",
+  "type": "module",
+  "license": "MIT",
+  "author": "Asheblog",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Asheblog/antigravity-dsh-bridge.git"
+  },
+  "homepage": "https://github.com/Asheblog/antigravity-dsh-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/Asheblog/antigravity-dsh-bridge/issues"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "deepseek-harness",
+    "antigravity",
+    "mcp",
+    "code-review",
+    "bridge"
+  ],
+  "engines": {
+    "node": ">=22",
+    "dsh": ">=0.2.2"
+  },
+  "scripts": {
+    "test": "node --test",
+    "install:all": "node ./scripts/install.mjs"
+  },
+  "exports": {
+    ".": "./index.mjs",
+    "./locale/*.json": "./locale/*.json"
+  },
+  "files": [
+    "index.mjs",
+    "cordis.patch.yml",
+    "locale",
+    "antigravity-plugin",
+    "scripts",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

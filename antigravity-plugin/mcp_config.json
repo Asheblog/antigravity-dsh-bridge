@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "dsh-code-review": {
+      "command": "node",
+      "args": [
+        "./scripts/mcp-server.mjs"
+      ],
+      "env": {}
+    }
+  }
+}
