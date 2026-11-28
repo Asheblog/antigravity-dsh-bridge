@@ -7,9 +7,45 @@ import { dirname, join, resolve } from 'node:path';
 export const name = 'antigravity-dsh-bridge';
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'sessions', 'llm'];
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const QUESTION_CARD_TOOLS = new Set(['ask_user', 'ask_user_question', 'question']);
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+
+function validateLoopbackCallback(cb) {
+  if (cb === undefined || cb === null) return null;
+  if (typeof cb !== 'object' || Array.isArray(cb)) {
+    throw Object.assign(new Error('callback must be an object'), { statusCode: 400, code: 'INVALID_CALLBACK' });
+  }
+  const url = typeof cb.url === 'string' ? cb.url.trim() : '';
+  const token = typeof cb.token === 'string' ? cb.token.trim() : '';
+  const conversationId = typeof cb.conversationId === 'string' ? cb.conversationId.trim() : '';
+  const repoPath = typeof cb.repoPath === 'string' && cb.repoPath.trim() ? cb.repoPath.trim() : null;
+  if (!url || !token || !conversationId) {
+    throw Object.assign(new Error('callback requires non-empty url, token, and conversationId'), {
+      statusCode: 400,
+      code: 'INVALID_CALLBACK',
+    });
+  }
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw Object.assign(new Error(`Invalid callback URL: ${url}`), { statusCode: 400, code: 'INVALID_CALLBACK' });
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol) || !LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+    throw Object.assign(new Error('callback URL must use http/https targeting a loopback host'), {
+      statusCode: 400,
+      code: 'INVALID_CALLBACK',
+    });
+  }
+  return {
+    url: parsed.toString(),
+    token,
+    conversationId,
+    ...(repoPath ? { repoPath } : {}),
+  };
+}
 
 function dshHome() {
   return process.env.DSH_HOME || join(homedir(), '.dsh');
@@ -235,12 +271,117 @@ export async function createBridgeServer(ctx, options = {}) {
   const endpointFile = options.endpointPath || defaultEndpointPath();
   const settleMs = options.settleMs ?? 300;
   const pollSliceMs = options.pollSliceMs ?? 1000;
+  const activeJobsGraceMs = options.activeJobsGraceMs ?? 15000;
   const activeWaits = new Set();
   const managedSessions = new Set();
   const pendingInteractions = new Map();
   const interactionWaiters = new Map();
+  const sessionCallbacks = new Map();
+  const activeWatchers = new Map();
   const waterfallDisposers = [];
   let disposed = false;
+
+  async function deliverCallback(callback, payload) {
+    if (!callback?.url || !callback?.token) return false;
+    const delays = [0, 500, 1500];
+    let lastErr = null;
+    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+      if (disposed) return false;
+      if (delays[attempt] > 0) {
+        try {
+          await delay(delays[attempt]);
+        } catch {
+          return false;
+        }
+      }
+      const reqAc = new AbortController();
+      const timer = setTimeout(() => reqAc.abort(new Error('Callback request timed out')), 10000);
+      timer.unref?.();
+      try {
+        const res = await fetch(callback.url, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${callback.token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+          signal: reqAc.signal,
+        });
+        if (res.ok) return true;
+        const bodyText = await res.text().catch(() => '');
+        lastErr = new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`);
+        if (res.status >= 400 && res.status < 500) break;
+      } catch (err) {
+        lastErr = err;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    ctx.get?.('logger')?.warn?.(
+      `antigravity-dsh-bridge failed to deliver push callback for ${payload?.sessionId ?? 'unknown'}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+    );
+    return false;
+  }
+
+  async function waitForProgressingSubagents(agent, remainingMs, signal, sessionId) {
+    const subagents = ctx.get?.('subagents');
+    if (!subagents) return { kind: 'done', worked: false };
+
+    let wokenByInteraction = false;
+    let removeWake = () => {};
+    const interactionWake = new Promise((resolveWake) => {
+      removeWake = addInteractionWaiter(sessionId, () => {
+        wokenByInteraction = true;
+        resolveWake({ kind: 'interaction-arrived' });
+      });
+    });
+
+    try {
+      const manager = subagents.manager;
+      if (manager?.resident && manager?.materializations) {
+        const pending = [...manager.materializations].filter((item) => item && item.root === agent);
+        const children = [...manager.resident.values()].filter((item) => item && item.root === agent);
+        const progressing = children.filter(
+          (item) =>
+            item.kind === 'external' ||
+            item.closing !== undefined ||
+            item.handle?.agent?.status !== 'idle' ||
+            (item.handle?.agent?.inbox?.nextTurn?.length ?? 0) > 0 ||
+            (item.handle?.agent?.inbox?.nextStep?.length ?? 0) > 0,
+        );
+        // Idle local resident subagents with empty inbox stay parked without blocking host completion.
+        if (pending.length === 0 && progressing.length === 0) {
+          return { kind: 'done', worked: false };
+        }
+        const waits = [
+          ...pending.map((item) => item.settled),
+          ...progressing.map((item) =>
+            item.kind === 'local' && typeof item.handle?.agent?.whenIdle === 'function'
+              ? item.handle.agent.whenIdle()
+              : item.result?.promise?.catch?.(() => undefined),
+          ),
+        ].filter(Boolean);
+        return await Promise.race([
+          Promise.all(waits).then(() => ({ kind: 'done', worked: true })),
+          delay(remainingMs, signal).then(() => ({ kind: 'timeout' })),
+          interactionWake,
+        ]);
+      }
+
+      if (typeof subagents.waitForTreeWork === 'function') {
+        return await Promise.race([
+          subagents.waitForTreeWork(agent).then((worked) => ({ kind: 'done', worked })),
+          delay(remainingMs, signal).then(() => ({ kind: 'timeout' })),
+          interactionWake,
+        ]);
+      }
+
+      return { kind: 'done', worked: false };
+    } finally {
+      removeWake();
+      void wokenByInteraction;
+    }
+  }
 
   function notifyInteractionWaiters(sessionId) {
     const set = interactionWaiters.get(sessionId);
@@ -398,6 +539,7 @@ export async function createBridgeServer(ctx, options = {}) {
       hasJobs: Boolean(ctx.get?.('jobs')),
       hasAgentPresets: Boolean(ctx.get?.('agentPresets')),
       hasPermissionPresets: Boolean(ctx.get?.('permissionPresets')),
+      supportsPushCallback: true,
     });
   }
 
@@ -523,6 +665,7 @@ export async function createBridgeServer(ctx, options = {}) {
     const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
     if (!cwd) return sendJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'cwd is required' });
     if (!prompt) return sendJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'prompt is required' });
+    const callback = validateLoopbackCallback(body.callback);
 
     let stat;
     try {
@@ -663,6 +806,11 @@ export async function createBridgeServer(ctx, options = {}) {
       });
     }
 
+    if (callback) {
+      sessionCallbacks.set(agent.id, callback);
+      startPushWatcher(agent.id, { afterSeq, callback });
+    }
+
     const actualPreset = ctx.get?.('agentPresets')?.presetForSession?.(agent.session) ?? requestedPreset ?? null;
     return sendJson(res, 200, {
       ok: true,
@@ -673,7 +821,313 @@ export async function createBridgeServer(ctx, options = {}) {
       model: appliedModel,
       afterSeq,
       reused,
+      pushRegistered: Boolean(callback),
     });
+  }
+
+  async function waitForSessionSettlement(sessionId, { afterSeq = -1, maxMessages = 50, timeoutMs = 150000, signal } = {}) {
+    const deadlineMs = Date.now() + timeoutMs;
+    let jobsIdleSince = null;
+    let jobsIdleSeq = null;
+
+    while (!disposed && !signal?.aborted) {
+      const earlyInteraction = getPendingInteractionForSession(sessionId);
+      if (earlyInteraction) {
+        const live = ctx.agents.get(sessionId);
+        const extracted = live
+          ? extractMessagesFromSession(live, afterSeq, maxMessages)
+          : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
+        return {
+          status: 'input_required',
+          sessionId,
+          cursor: live ? Number(live.session?.seq ?? 0) - 1 : afterSeq,
+          pendingInput: [earlyInteraction.kind],
+          interaction: earlyInteraction,
+          activeJobs: listActiveJobs(ctx, sessionId),
+          ...extracted,
+        };
+      }
+
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        const live = ctx.agents.get(sessionId);
+        const extracted = live
+          ? extractMessagesFromSession(live, afterSeq, maxMessages)
+          : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
+        return {
+          status: 'running',
+          sessionId,
+          cursor: live ? Number(live.session?.seq ?? 0) - 1 : afterSeq,
+          activeJobs: listActiveJobs(ctx, sessionId),
+          ...extracted,
+        };
+      }
+
+      const waitSliceAc = new AbortController();
+      const onParentAbort = () => waitSliceAc.abort(signal?.reason);
+      signal?.addEventListener('abort', onParentAbort, { once: true });
+
+      let wokenByInteraction = false;
+      let removeWaiter = () => {};
+      const wakePromise = new Promise((resolveWake) => {
+        removeWaiter = addInteractionWaiter(sessionId, () => {
+          wokenByInteraction = true;
+          waitSliceAc.abort(new Error('Interaction arrived'));
+          resolveWake({ reason: 'interaction-arrived' });
+        });
+      });
+
+      let waitRes;
+      try {
+        const controllerWait = ctx.sessionController
+          .wait({ sessionId, afterSeq, timeoutMs: Math.max(1, remaining), maxMessages }, waitSliceAc.signal)
+          .catch((err) => {
+            if (wokenByInteraction) return { reason: 'interaction-arrived' };
+            throw err;
+          });
+        waitRes = await Promise.race([controllerWait, wakePromise]);
+      } finally {
+        removeWaiter();
+        signal?.removeEventListener('abort', onParentAbort);
+      }
+
+      if (wokenByInteraction || waitRes.reason === 'interaction-arrived') {
+        continue;
+      }
+
+      if (waitRes.reason === 'input-required') {
+        const live = ctx.agents.get(sessionId);
+        const extracted = live
+          ? extractMessagesFromSession(live, afterSeq, maxMessages)
+          : extractMessagesFromWaitOutput(waitRes.output, maxMessages);
+        const interaction = getPendingInteractionForSession(sessionId);
+        return {
+          status: 'input_required',
+          sessionId,
+          cursor: waitRes.state?.cursor ?? afterSeq,
+          pendingInput: waitRes.state?.pendingInput ?? (interaction ? [interaction.kind] : []),
+          ...(interaction ? { interaction } : {}),
+          activeJobs: listActiveJobs(ctx, sessionId),
+          ...extracted,
+        };
+      }
+
+      if (waitRes.reason === 'timeout') {
+        const live = ctx.agents.get(sessionId);
+        const extracted = live
+          ? extractMessagesFromSession(live, afterSeq, maxMessages)
+          : extractMessagesFromWaitOutput(waitRes.output, maxMessages);
+        return {
+          status: 'running',
+          sessionId,
+          cursor: waitRes.state?.cursor ?? afterSeq,
+          activeJobs: listActiveJobs(ctx, sessionId),
+          ...extracted,
+        };
+      }
+
+      const agent = ctx.agents.get(sessionId);
+      if (!agent) {
+        const extracted = extractMessagesFromWaitOutput(waitRes.output, maxMessages);
+        return {
+          status: 'completed',
+          sessionId,
+          cursor: waitRes.state?.cursor ?? afterSeq,
+          model: null,
+          activeJobs: [],
+          ...extracted,
+        };
+      }
+
+      const hasInbox = (agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0;
+      if (hasInbox || agent.status !== 'idle') {
+        jobsIdleSince = null;
+        jobsIdleSeq = null;
+        const sleepMs = Math.min(250, Math.max(0, deadlineMs - Date.now()));
+        if (sleepMs > 0) await delay(sleepMs, signal);
+        continue;
+      }
+
+      const curSeq = agent.session?.seq;
+      if (curSeq !== jobsIdleSeq) {
+        jobsIdleSince = null;
+        jobsIdleSeq = null;
+      }
+
+      const subRemaining = deadlineMs - Date.now();
+      if (subRemaining <= 0) continue;
+      const seqBeforeSub = agent.session?.seq;
+      const subOutcome = await waitForProgressingSubagents(agent, subRemaining, signal, sessionId);
+      if (subOutcome.kind === 'interaction-arrived') {
+        continue;
+      }
+      if (subOutcome.kind === 'timeout') {
+        const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
+        return {
+          status: 'running',
+          waitingOn: 'subagents',
+          sessionId,
+          cursor: Number(agent.session?.seq ?? 0) - 1,
+          activeJobs: listActiveJobs(ctx, sessionId),
+          ...extracted,
+        };
+      }
+      if (subOutcome.worked || agent.status !== 'idle' || agent.session?.seq !== seqBeforeSub) {
+        continue;
+      }
+
+      const activeJobs = listActiveJobs(ctx, agent.id);
+      let residualJobs = [];
+      let jobsWarnings = [];
+      if (activeJobs.length > 0) {
+        const peek = extractMessagesFromSession(agent, afterSeq, maxMessages);
+        if (peek.finalText || peek.turnEndReason) {
+          if (jobsIdleSince === null) {
+            jobsIdleSince = Date.now();
+            jobsIdleSeq = curSeq;
+          }
+          const elapsedIdle = Date.now() - jobsIdleSince;
+          if (elapsedIdle >= activeJobsGraceMs) {
+            residualJobs = activeJobs;
+            jobsWarnings = [
+              'Session became idle with final output while background job(s) remained active; treating review as completed.',
+            ];
+          } else {
+            const sleepMs = Math.min(
+              pollSliceMs,
+              Math.max(10, activeJobsGraceMs - elapsedIdle),
+              Math.max(0, deadlineMs - Date.now()),
+            );
+            if (sleepMs <= 0) {
+              return {
+                status: 'running',
+                waitingOn: 'jobs',
+                sessionId,
+                cursor: Number(agent.session?.seq ?? 0) - 1,
+                activeJobs,
+                ...peek,
+              };
+            }
+            await delay(sleepMs, signal);
+            continue;
+          }
+        } else {
+          const sleepMs = Math.min(pollSliceMs, Math.max(0, deadlineMs - Date.now()));
+          if (sleepMs <= 0) {
+            return {
+              status: 'running',
+              waitingOn: 'jobs',
+              sessionId,
+              cursor: Number(agent.session?.seq ?? 0) - 1,
+              activeJobs,
+              ...peek,
+            };
+          }
+          await delay(sleepMs, signal);
+          continue;
+        }
+      }
+
+      const seqBeforeSettle = agent.session?.seq;
+      const settleSlice = Math.min(settleMs, Math.max(0, deadlineMs - Date.now()));
+      if (settleSlice > 0) await delay(settleSlice, signal);
+
+      const settledInbox = (agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0;
+      const settledJobs = listActiveJobs(ctx, agent.id);
+      if (
+        settledInbox ||
+        agent.status !== 'idle' ||
+        (settledJobs.length > 0 && jobsWarnings.length === 0) ||
+        agent.session?.seq !== seqBeforeSettle
+      ) {
+        continue;
+      }
+
+      const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
+      if (extracted.unansweredQuestionCards && extracted.unansweredQuestionCards.length > 0) {
+        const lastCard = extracted.unansweredQuestionCards[extracted.unansweredQuestionCards.length - 1];
+        return {
+          status: 'input_required',
+          sessionId,
+          cursor: Number(agent.session?.seq ?? 0) - 1,
+          pendingInput: ['question_card'],
+          interaction: {
+            interactionId: `card-${lastCard.callId}`,
+            kind: 'question_card',
+            toolName: lastCard.toolName,
+            title: lastCard.title,
+            subtitle: lastCard.subtitle,
+            questions: lastCard.questions,
+          },
+          activeJobs: residualJobs,
+          ...(jobsWarnings.length > 0 ? { warnings: jobsWarnings } : {}),
+          ...extracted,
+        };
+      }
+
+      try {
+        await ctx.sessions?.flush?.(agent.session);
+      } catch {
+        /* flush failure should not lose already-committed messages */
+      }
+
+      return {
+        status: 'completed',
+        sessionId,
+        cursor: Number(agent.session?.seq ?? 0) - 1,
+        model: agent.model?.current?.() ?? null,
+        activeJobs: residualJobs,
+        ...(jobsWarnings.length > 0 ? { warnings: jobsWarnings } : {}),
+        ...extracted,
+      };
+    }
+
+    return null;
+  }
+
+  function startPushWatcher(sessionId, { afterSeq, callback }) {
+    const existing = activeWatchers.get(sessionId);
+    if (existing) {
+      existing.abort(new Error('Replaced by newer watcher'));
+    }
+    const watcherAc = new AbortController();
+    activeWatchers.set(sessionId, watcherAc);
+
+    void (async () => {
+      try {
+        while (!disposed && !watcherAc.signal.aborted) {
+          const result = await waitForSessionSettlement(sessionId, {
+            afterSeq,
+            maxMessages: 50,
+            timeoutMs: 120000,
+            signal: watcherAc.signal,
+          });
+          if (!result || disposed || watcherAc.signal.aborted) break;
+          if (result.status === 'running') continue;
+          if (result.status === 'completed' || result.status === 'input_required') {
+            await deliverCallback(callback, {
+              eventId: randomUUID(),
+              event: result.status,
+              conversationId: callback.conversationId,
+              repoPath: callback.repoPath ?? null,
+              afterSeq,
+              ...result,
+            });
+            break;
+          }
+        }
+      } catch (err) {
+        if (!watcherAc.signal.aborted && !disposed) {
+          ctx.get?.('logger')?.warn?.(
+            `antigravity-dsh-bridge push watcher error for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } finally {
+        if (activeWatchers.get(sessionId) === watcherAc) {
+          activeWatchers.delete(sessionId);
+        }
+      }
+    })();
   }
 
   async function handleReviewWait(req, res) {
@@ -685,7 +1139,6 @@ export async function createBridgeServer(ctx, options = {}) {
     const maxMessages = Number.isSafeInteger(body.maxMessages) && body.maxMessages > 0 ? body.maxMessages : 50;
     const rawTimeout = Number(body.timeoutMs ?? 150000);
     const timeoutMs = Math.max(1000, Math.min(300000, Number.isFinite(rawTimeout) ? Math.floor(rawTimeout) : 150000));
-    const deadlineMs = Date.now() + timeoutMs;
 
     const ac = new AbortController();
     activeWaits.add(ac);
@@ -695,226 +1148,16 @@ export async function createBridgeServer(ctx, options = {}) {
     req.on('close', onReqClose);
 
     try {
-      while (!disposed && !ac.signal.aborted) {
-        const earlyInteraction = getPendingInteractionForSession(sessionId);
-        if (earlyInteraction) {
-          const live = ctx.agents.get(sessionId);
-          const extracted = live
-            ? extractMessagesFromSession(live, afterSeq, maxMessages)
-            : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
-          return sendJson(res, 200, {
-            ok: true,
-            status: 'input_required',
-            sessionId,
-            cursor: live ? Number(live.session?.seq ?? 0) - 1 : afterSeq,
-            pendingInput: [earlyInteraction.kind],
-            interaction: earlyInteraction,
-            activeJobs: listActiveJobs(ctx, sessionId),
-            ...extracted,
-          });
-        }
-
-        const remaining = deadlineMs - Date.now();
-        if (remaining <= 0) {
-          const live = ctx.agents.get(sessionId);
-          const extracted = live
-            ? extractMessagesFromSession(live, afterSeq, maxMessages)
-            : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
-          return sendJson(res, 200, {
-            ok: true,
-            status: 'running',
-            sessionId,
-            cursor: live ? Number(live.session?.seq ?? 0) - 1 : afterSeq,
-            activeJobs: listActiveJobs(ctx, sessionId),
-            ...extracted,
-          });
-        }
-
-        const waitSliceAc = new AbortController();
-        const onParentAbort = () => waitSliceAc.abort(ac.signal.reason);
-        ac.signal.addEventListener('abort', onParentAbort, { once: true });
-
-        let wokenByInteraction = false;
-        let removeWaiter = () => {};
-        const wakePromise = new Promise((resolveWake) => {
-          removeWaiter = addInteractionWaiter(sessionId, () => {
-            wokenByInteraction = true;
-            waitSliceAc.abort(new Error('Interaction arrived'));
-            resolveWake({ reason: 'interaction-arrived' });
-          });
-        });
-
-        let waitRes;
-        try {
-          const controllerWait = ctx.sessionController
-            .wait({ sessionId, afterSeq, timeoutMs: Math.max(1, remaining), maxMessages }, waitSliceAc.signal)
-            .catch((err) => {
-              if (wokenByInteraction) return { reason: 'interaction-arrived' };
-              throw err;
-            });
-          waitRes = await Promise.race([controllerWait, wakePromise]);
-        } finally {
-          removeWaiter();
-          ac.signal.removeEventListener('abort', onParentAbort);
-        }
-
-        if (wokenByInteraction || waitRes.reason === 'interaction-arrived') {
-          continue;
-        }
-
-        if (waitRes.reason === 'input-required') {
-          const live = ctx.agents.get(sessionId);
-          const extracted = live
-            ? extractMessagesFromSession(live, afterSeq, maxMessages)
-            : extractMessagesFromWaitOutput(waitRes.output, maxMessages);
-          const interaction = getPendingInteractionForSession(sessionId);
-          return sendJson(res, 200, {
-            ok: true,
-            status: 'input_required',
-            sessionId,
-            cursor: waitRes.state?.cursor ?? afterSeq,
-            pendingInput: waitRes.state?.pendingInput ?? (interaction ? [interaction.kind] : []),
-            ...(interaction ? { interaction } : {}),
-            activeJobs: listActiveJobs(ctx, sessionId),
-            ...extracted,
-          });
-        }
-
-        if (waitRes.reason === 'timeout') {
-          const live = ctx.agents.get(sessionId);
-          const extracted = live
-            ? extractMessagesFromSession(live, afterSeq, maxMessages)
-            : extractMessagesFromWaitOutput(waitRes.output, maxMessages);
-          return sendJson(res, 200, {
-            ok: true,
-            status: 'running',
-            sessionId,
-            cursor: waitRes.state?.cursor ?? afterSeq,
-            activeJobs: listActiveJobs(ctx, sessionId),
-            ...extracted,
-          });
-        }
-
-        const agent = ctx.agents.get(sessionId);
-        if (!agent) {
-          const extracted = extractMessagesFromWaitOutput(waitRes.output, maxMessages);
-          return sendJson(res, 200, {
-            ok: true,
-            status: 'completed',
-            sessionId,
-            cursor: waitRes.state?.cursor ?? afterSeq,
-            model: null,
-            activeJobs: [],
-            ...extracted,
-          });
-        }
-
-        const hasInbox = (agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0;
-        if (hasInbox || agent.status !== 'idle') {
-          const sleepMs = Math.min(250, Math.max(0, deadlineMs - Date.now()));
-          if (sleepMs > 0) await delay(sleepMs, ac.signal);
-          continue;
-        }
-
-        const subagents = ctx.get?.('subagents');
-        if (subagents && typeof subagents.waitForTreeWork === 'function') {
-          const subRemaining = deadlineMs - Date.now();
-          if (subRemaining <= 0) continue;
-          const seqBeforeSub = agent.session?.seq;
-          let timedOut = false;
-          const outcome = await Promise.race([
-            subagents.waitForTreeWork(agent).then((worked) => ({ kind: 'done', worked })),
-            delay(subRemaining, ac.signal).then(() => {
-              timedOut = true;
-              return { kind: 'timeout' };
-            }),
-          ]);
-          if (timedOut || outcome.kind === 'timeout') {
-            const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
-            return sendJson(res, 200, {
-              ok: true,
-              status: 'running',
-              waitingOn: 'subagents',
-              sessionId,
-              cursor: Number(agent.session?.seq ?? 0) - 1,
-              activeJobs: listActiveJobs(ctx, sessionId),
-              ...extracted,
-            });
-          }
-          if (outcome.worked || agent.status !== 'idle' || agent.session?.seq !== seqBeforeSub) {
-            continue;
-          }
-        }
-
-        const activeJobs = listActiveJobs(ctx, agent.id);
-        if (activeJobs.length > 0) {
-          const sleepMs = Math.min(pollSliceMs, Math.max(0, deadlineMs - Date.now()));
-          if (sleepMs <= 0) {
-            const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
-            return sendJson(res, 200, {
-              ok: true,
-              status: 'running',
-              waitingOn: 'jobs',
-              sessionId,
-              cursor: Number(agent.session?.seq ?? 0) - 1,
-              activeJobs,
-              ...extracted,
-            });
-          }
-          await delay(sleepMs, ac.signal);
-          continue;
-        }
-
-        const seqBeforeSettle = agent.session?.seq;
-        const settleSlice = Math.min(settleMs, Math.max(0, deadlineMs - Date.now()));
-        if (settleSlice > 0) await delay(settleSlice, ac.signal);
-
-        const settledInbox = (agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0;
-        const settledJobs = listActiveJobs(ctx, agent.id);
-        if (settledInbox || agent.status !== 'idle' || settledJobs.length > 0 || agent.session?.seq !== seqBeforeSettle) {
-          continue;
-        }
-
-        const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
-        if (extracted.unansweredQuestionCards && extracted.unansweredQuestionCards.length > 0) {
-          const lastCard = extracted.unansweredQuestionCards[extracted.unansweredQuestionCards.length - 1];
-          return sendJson(res, 200, {
-            ok: true,
-            status: 'input_required',
-            sessionId,
-            cursor: Number(agent.session?.seq ?? 0) - 1,
-            pendingInput: ['question_card'],
-            interaction: {
-              interactionId: `card-${lastCard.callId}`,
-              kind: 'question_card',
-              toolName: lastCard.toolName,
-              title: lastCard.title,
-              subtitle: lastCard.subtitle,
-              questions: lastCard.questions,
-            },
-            activeJobs: [],
-            ...extracted,
-          });
-        }
-
-        try {
-          await ctx.sessions?.flush?.(agent.session);
-        } catch {
-          /* flush failure should not lose already-committed messages */
-        }
-
-        return sendJson(res, 200, {
-          ok: true,
-          status: 'completed',
-          sessionId,
-          cursor: Number(agent.session?.seq ?? 0) - 1,
-          model: agent.model?.current?.() ?? null,
-          activeJobs: [],
-          ...extracted,
-        });
+      const outcome = await waitForSessionSettlement(sessionId, {
+        afterSeq,
+        maxMessages,
+        timeoutMs,
+        signal: ac.signal,
+      });
+      if (!outcome) {
+        return sendJson(res, 499, { ok: false, code: 'WAIT_ABORTED', error: 'Wait aborted' });
       }
-
-      return sendJson(res, 499, { ok: false, code: 'WAIT_ABORTED', error: 'Wait aborted' });
+      return sendJson(res, 200, { ok: true, ...outcome });
     } finally {
       req.off('close', onReqClose);
       activeWaits.delete(ac);
@@ -956,6 +1199,9 @@ export async function createBridgeServer(ctx, options = {}) {
     const body = await readJsonBody(req);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
     if (!sessionId) return sendJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'sessionId is required' });
+    const validatedCallback = validateLoopbackCallback(body.callback);
+    const effectiveCallback = validatedCallback || sessionCallbacks.get(sessionId) || null;
+    if (effectiveCallback) sessionCallbacks.set(sessionId, effectiveCallback);
 
     const requestedId = typeof body.interactionId === 'string' && body.interactionId.trim() ? body.interactionId.trim() : null;
     const replyText = typeof body.replyText === 'string' && body.replyText.trim() ? body.replyText.trim() : '';
@@ -1006,6 +1252,7 @@ export async function createBridgeServer(ctx, options = {}) {
         pendingInteractions.delete(target.interactionId);
         target.cleanup();
         target.resolve({ answers });
+        if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
         return sendJson(res, 200, {
           ok: true,
           resolved: 'question',
@@ -1013,6 +1260,7 @@ export async function createBridgeServer(ctx, options = {}) {
           sessionId,
           answers,
           afterSeq,
+          pushRegistered: Boolean(effectiveCallback),
         });
       }
 
@@ -1036,6 +1284,7 @@ export async function createBridgeServer(ctx, options = {}) {
         pendingInteractions.delete(target.interactionId);
         target.cleanup();
         target.resolve(outcome);
+        if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
         return sendJson(res, 200, {
           ok: true,
           resolved: 'approval',
@@ -1043,6 +1292,7 @@ export async function createBridgeServer(ctx, options = {}) {
           sessionId,
           outcome,
           afterSeq,
+          pushRegistered: Boolean(effectiveCallback),
         });
       }
     }
@@ -1062,6 +1312,7 @@ export async function createBridgeServer(ctx, options = {}) {
               ? 'cancelled'
               : 'allowed-once';
           gw.settleRemoteEvent(pending, { kind: 'result', value: outcome });
+          if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
           return sendJson(res, 200, {
             ok: true,
             resolved: 'approval',
@@ -1070,11 +1321,13 @@ export async function createBridgeServer(ctx, options = {}) {
             sessionId,
             outcome,
             afterSeq,
+            pushRegistered: Boolean(effectiveCallback),
           });
         }
         if (ev === 'user-questions/request') {
           const answers = Array.isArray(body.answers) ? body.answers : [{ id: 'q1', selected: [], custom: replyText }];
           gw.settleRemoteEvent(pending, { kind: 'result', value: { answers } });
+          if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
           return sendJson(res, 200, {
             ok: true,
             resolved: 'question',
@@ -1083,6 +1336,7 @@ export async function createBridgeServer(ctx, options = {}) {
             sessionId,
             answers,
             afterSeq,
+            pushRegistered: Boolean(effectiveCallback),
           });
         }
       }
@@ -1142,12 +1396,14 @@ export async function createBridgeServer(ctx, options = {}) {
       return sendJson(res, 500, { ok: false, code: 'NO_DELIVERY_METHOD', error: 'Agent cannot receive followup' });
     }
 
+    if (effectiveCallback) startPushWatcher(sessionId, { afterSeq: msgAfterSeq, callback: effectiveCallback });
     return sendJson(res, 200, {
       ok: true,
       resolved: 'followup',
       interactionId: requestedId,
       sessionId,
       afterSeq: msgAfterSeq,
+      pushRegistered: Boolean(effectiveCallback),
     });
   }
 
@@ -1155,6 +1411,12 @@ export async function createBridgeServer(ctx, options = {}) {
     const body = await readJsonBody(req);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
     if (!sessionId) return sendJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'sessionId is required' });
+
+    const existingWatcher = activeWatchers.get(sessionId);
+    if (existingWatcher) {
+      existingWatcher.abort(new Error('Review cancelled'));
+      activeWatchers.delete(sessionId);
+    }
 
     if (typeof ctx.sessionController.cancel === 'function') {
       const result = await ctx.sessionController.cancel({ sessionId });
@@ -1225,6 +1487,11 @@ export async function createBridgeServer(ctx, options = {}) {
   async function close() {
     if (disposed) return;
     disposed = true;
+    for (const watcherAc of activeWatchers.values()) {
+      watcherAc.abort(new Error('Bridge shutting down'));
+    }
+    activeWatchers.clear();
+    sessionCallbacks.clear();
     for (const disposeFn of waterfallDisposers) {
       try {
         disposeFn?.();

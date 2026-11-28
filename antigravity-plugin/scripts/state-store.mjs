@@ -27,6 +27,47 @@ export function getEndpointPath() {
   return join(dshHome, 'state', 'antigravity-bridge', 'endpoint.json');
 }
 
+export function getSidecarEndpointPath() {
+  if (process.env.DSH_SIDECAR_ENDPOINT) return process.env.DSH_SIDECAR_ENDPOINT;
+  return join(homedir(), '.gemini', 'antigravity', 'plugin_data', 'dsh-code-review', 'sidecar-endpoint.json');
+}
+
+export async function probeSidecarHealth(endpointPath = getSidecarEndpointPath()) {
+  const endpoint = readJsonFile(endpointPath, null);
+  if (!endpoint || typeof endpoint.url !== 'string' || typeof endpoint.token !== 'string' || !endpoint.url || !endpoint.token) {
+    return { ok: false, reason: 'sidecar_endpoint_missing', endpointPath };
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(new Error('Sidecar health check timed out')), 1500);
+  timer.unref?.();
+  try {
+    const res = await fetch(`${endpoint.url}/health`, {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${endpoint.token}` },
+      signal: ac.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, reason: `HTTP ${res.status}`, endpoint };
+    }
+    const health = await res.json();
+    if (!health?.ok) {
+      return { ok: false, reason: 'sidecar_unhealthy', endpoint, health };
+    }
+    if (!health?.hasLsAddress) {
+      return { ok: false, reason: 'sidecar_missing_ls_address', endpoint, health };
+    }
+    return { ok: true, endpoint, health, reason: 'ok' };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: error instanceof Error ? error.message : String(error),
+      endpoint,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function normalizePathKey(targetPath) {
   const abs = resolve(targetPath);
   let real = abs;

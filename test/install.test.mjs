@@ -10,8 +10,22 @@ test('installer sets up both DSH and Antigravity sides idempotently and uninstal
   const dshHome = join(tempRoot, '.dsh');
   const desktopDir = join(dshHome, 'profiles', 'desktop');
   const agyPluginsDir = join(tempRoot, 'agy-plugins');
+  const agyConfig = join(tempRoot, 'agy-config.json');
   mkdirSync(desktopDir, { recursive: true });
   mkdirSync(agyPluginsDir, { recursive: true });
+
+  writeFileSync(
+    agyConfig,
+    JSON.stringify(
+      {
+        plugins: { existing: { enabled: true } },
+        sidecars: { 'other/sidecar': { enabled: true } },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  );
 
   const initialPkg = {
     name: 'dsh-profile-desktop',
@@ -33,6 +47,8 @@ test('installer sets up both DSH and Antigravity sides idempotently and uninstal
       dshHome,
       '--agy-plugins-dir',
       agyPluginsDir,
+      '--agy-config',
+      agyConfig,
       '--preset',
       'deep-ptc',
       '--provider',
@@ -44,6 +60,7 @@ test('installer sets up both DSH and Antigravity sides idempotently and uninstal
     ]);
     assert.equal(res1.dsh.installed, true);
     assert.equal(res1.antigravity.installed, true);
+    assert.equal(res1.antigravity.sidecarConfig.updated, true);
 
     assert.equal(existsSync(join(desktopDir, 'local-plugins', 'antigravity-dsh-bridge', 'index.mjs')), true);
     assert.equal(existsSync(join(desktopDir, 'node_modules', 'antigravity-dsh-bridge', 'index.mjs')), true);
@@ -58,6 +75,13 @@ test('installer sets up both DSH and Antigravity sides idempotently and uninstal
     assert.equal(existsSync(join(agyDir, 'ui', 'settings-app.html')), true);
     assert.equal(existsSync(join(agyDir, 'rules', 'AGENTS.md')), true);
     assert.equal(existsSync(join(agyDir, 'skills', 'dsh-review', 'SKILL.md')), true);
+    assert.equal(existsSync(join(agyDir, 'sidecars', 'notifier', 'sidecar.json')), true);
+    assert.equal(existsSync(join(agyDir, 'sidecars', 'notifier', 'notifier.mjs')), true);
+
+    const cfgAfterInstall = JSON.parse(readFileSync(agyConfig, 'utf8'));
+    assert.equal(cfgAfterInstall.plugins.existing.enabled, true);
+    assert.equal(cfgAfterInstall.sidecars['other/sidecar'].enabled, true);
+    assert.equal(cfgAfterInstall.sidecars['dsh-code-review/notifier'].enabled, true);
 
     const mcpCfg = JSON.parse(readFileSync(join(agyDir, 'mcp_config.json'), 'utf8'));
     const srv = mcpCfg.mcpServers['dsh-code-review'];
@@ -71,20 +95,25 @@ test('installer sets up both DSH and Antigravity sides idempotently and uninstal
     });
 
     // Idempotent second install does not duplicate bundle entry
-    runInstaller(['--dsh-home', dshHome, '--agy-plugins-dir', agyPluginsDir]);
+    runInstaller(['--dsh-home', dshHome, '--agy-plugins-dir', agyPluginsDir, '--agy-config', agyConfig]);
     const pkgAfterSecond = JSON.parse(readFileSync(join(desktopDir, 'package.json'), 'utf8'));
     assert.equal(
       pkgAfterSecond.dsh.profile.bundles.filter((b) => b === 'antigravity-dsh-bridge').length,
       1,
     );
 
-    // Uninstall removes both sides cleanly
-    const un = runInstaller(['--uninstall', '--dsh-home', dshHome, '--agy-plugins-dir', agyPluginsDir]);
+    // Uninstall removes both sides cleanly and keeps unrelated config entries
+    const un = runInstaller(['--uninstall', '--dsh-home', dshHome, '--agy-plugins-dir', agyPluginsDir, '--agy-config', agyConfig]);
     assert.equal(un.dsh.uninstalled, true);
     assert.equal(un.antigravity.uninstalled, true);
     assert.equal(existsSync(agyDir), false);
     assert.equal(existsSync(join(desktopDir, 'local-plugins', 'antigravity-dsh-bridge')), false);
     assert.equal(existsSync(join(desktopDir, 'node_modules', 'antigravity-dsh-bridge')), false);
+
+    const cfgAfterUninstall = JSON.parse(readFileSync(agyConfig, 'utf8'));
+    assert.equal(cfgAfterUninstall.plugins.existing.enabled, true);
+    assert.equal(cfgAfterUninstall.sidecars['other/sidecar'].enabled, true);
+    assert.equal(cfgAfterUninstall.sidecars['dsh-code-review/notifier'], undefined);
 
     const pkgAfterUninstall = JSON.parse(readFileSync(join(desktopDir, 'package.json'), 'utf8'));
     assert.equal(pkgAfterUninstall.dependencies['antigravity-dsh-bridge'], undefined);

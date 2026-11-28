@@ -12,6 +12,7 @@ import {
   loadSettings,
   lookupSessionMeta,
   normalizePathKey,
+  probeSidecarHealth,
   recordSessionMapping,
   resolveStoredSessionId,
   saveSettings,
@@ -19,7 +20,7 @@ import {
 
 const SERVER_INFO = {
   name: 'dsh-code-review',
-  version: '0.4.0',
+  version: '0.5.0',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
@@ -87,6 +88,7 @@ async function collectUiState({ autoLaunch = false } = {}) {
   const settings = loadSettings(dataDir);
   const discoveredExe = discoverDshExecutable();
   const sessions = listSessionMappings(dataDir);
+  const sidecar = await probeSidecarHealth();
 
   let health = { ok: false, reason: 'endpoint_missing', endpointPath: getEndpointPath() };
   let catalog = null;
@@ -121,6 +123,7 @@ async function collectUiState({ autoLaunch = false } = {}) {
   return {
     settings,
     health,
+    sidecar,
     discoveredExe,
     catalog,
     sessions,
@@ -234,6 +237,12 @@ const TOOL_DEFINITIONS = [
         provider: { type: 'string', description: 'Optional DSH model provider override.' },
         model: { type: 'string', description: 'Optional DSH model ID override.' },
         reasoningEffort: { type: 'string', description: 'Optional reasoning effort override (e.g. "xhigh").' },
+        waitMode: {
+          type: 'string',
+          enum: ['auto', 'push', 'wait'],
+          description:
+            'Result delivery mode: "auto" (default, uses Sidecar agentapi push when available and falls back to dsh_review_wait), "push", or "wait" (always block/poll via dsh_review_wait).',
+        },
       },
       required: ['repoPath', 'taskSummary'],
       additionalProperties: false,
@@ -440,6 +449,7 @@ async function handleToolCall(name, args = {}) {
   if (name === 'dsh_health') {
     const discoveredExe = discoverDshExecutable();
     const settings = loadSettings(dataDir);
+    const sidecar = await probeSidecarHealth();
     if (args.autoLaunch === true) {
       const online = await ensureBridgeOnline({ autoLaunch: true });
       let sessions = null;
@@ -455,6 +465,7 @@ async function handleToolCall(name, args = {}) {
         launched: online.launched,
         ...(online.launchMethod ? { launchMethod: online.launchMethod } : {}),
         discoveredExe,
+        sidecar,
         settings,
         ...(sessions ? { sessions: sessions.items } : {}),
       });
@@ -465,6 +476,7 @@ async function handleToolCall(name, args = {}) {
       return toolResult({
         health: { ok: false, reason: 'endpoint_missing', endpointPath: getEndpointPath() },
         discoveredExe,
+        sidecar,
         settings,
       });
     }
@@ -473,6 +485,7 @@ async function handleToolCall(name, args = {}) {
       return toolResult({
         health: { ok: false, reason: probe.error, endpointUrl: endpoint.url },
         discoveredExe,
+        sidecar,
         settings,
       });
     }
@@ -487,6 +500,7 @@ async function handleToolCall(name, args = {}) {
     return toolResult({
       health: probe.health,
       discoveredExe,
+      sidecar,
       settings,
       ...(sessions ? { sessions: sessions.items } : {}),
     });
@@ -526,6 +540,30 @@ async function handleToolCall(name, args = {}) {
       typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : null;
     const conversationId =
       typeof args.conversationId === 'string' && args.conversationId.trim() ? args.conversationId.trim() : null;
+    const waitMode = typeof args.waitMode === 'string' && args.waitMode.trim() ? args.waitMode.trim() : 'auto';
+
+    let sidecarProbe = null;
+    let callback = null;
+    let pushUnavailableReason = null;
+    if (waitMode === 'wait') {
+      pushUnavailableReason = 'forced_wait';
+    } else if (!conversationId) {
+      pushUnavailableReason = 'missing_conversation_id';
+    } else {
+      sidecarProbe = await probeSidecarHealth();
+      if (!sidecarProbe.ok) {
+        pushUnavailableReason = sidecarProbe.reason || 'sidecar_offline';
+      } else if (online.health?.supportsPushCallback === false) {
+        pushUnavailableReason = 'bridge_no_push_support';
+      } else {
+        callback = {
+          url: `${sidecarProbe.endpoint.url}/dsh-event`,
+          token: sidecarProbe.endpoint.token,
+          conversationId,
+          repoPath: git.repoRoot,
+        };
+      }
+    }
 
     const reusePolicy = settings.sessionReusePolicy || 'per_task';
     const autoLookupSessionId =
@@ -568,6 +606,7 @@ async function handleToolCall(name, args = {}) {
       permissionPreset,
       title: `Code Review: ${featureBranch}`,
       deliveryMode: 'queue',
+      ...(callback ? { callback } : {}),
     };
 
     let response;
@@ -610,6 +649,12 @@ async function handleToolCall(name, args = {}) {
       dataDir,
     );
 
+    const pushActive = response.pushRegistered === true;
+    const mcpDeliveryMode = pushActive ? 'push' : 'wait';
+    if (!pushActive && !pushUnavailableReason) {
+      pushUnavailableReason = 'bridge_did_not_register_push';
+    }
+
     return toolResult({
       ...response,
       repoRoot: git.repoRoot,
@@ -617,6 +662,9 @@ async function handleToolCall(name, args = {}) {
       baseBranch,
       autoMergePush,
       sessionReusePolicy: reusePolicy,
+      deliveryMode: mcpDeliveryMode,
+      pushActive,
+      ...(pushUnavailableReason ? { pushUnavailableReason } : {}),
       ...(online.launched
         ? {
             autoLaunched: {
@@ -628,7 +676,9 @@ async function handleToolCall(name, args = {}) {
           }
         : {}),
       ...(fallbackNote ? { note: fallbackNote } : {}),
-      nextAction: `请立即调用 dsh_review_wait(sessionId="${response.sessionId}", afterSeq=${response.afterSeq}, repoPath="${git.repoRoot}") 等待评审与交付完成。`,
+      nextAction: pushActive
+        ? `DSH 已启动评审并注册 dsh-code-review/notifier 推送回调。请不要调用 dsh_review_wait 阻塞轮询；向用户简短说明已转交 DSH 后台异步评审后直接结束本轮，等待 DSH 完成或需要决策时自动通过 agentapi send-message 唤醒本对话。`
+        : `请立即调用 dsh_review_wait(sessionId="${response.sessionId}", afterSeq=${response.afterSeq}, repoPath="${git.repoRoot}") 等待评审与交付完成。`,
     });
   }
 
@@ -675,7 +725,7 @@ async function handleToolCall(name, args = {}) {
         : {}),
       ...(result.status === 'input_required'
         ? {
-            nextAction: `DSH 发起了询问/决策确认（非阻塞卡片或阻塞提问/审批）。请由你（Antigravity）结合当前任务目标与工程最佳实践直接替用户做出决策，立即调用 dsh_review_respond(sessionId="${sessionId}"${result.interaction?.interactionId ? `, interactionId="${result.interaction.interactionId}"` : ''}, ...) 提交选择或批准，随后继续调用 dsh_review_wait 直到评审完成；不要把该询问直接转抛给用户（除非缺少外部密钥/账号或存在任务外不可逆破坏风险）。`,
+            nextAction: `DSH 发起了询问/决策确认（非阻塞卡片或阻塞提问/审批）。请由你（Antigravity）结合当前任务目标与工程最佳实践直接替用户做出决策，立即调用 dsh_review_respond(sessionId="${sessionId}"${result.interaction?.interactionId ? `, interactionId="${result.interaction.interactionId}"` : ''}, ...) 提交选择或批准，随后继续等待或推进评审完成；不要把该询问直接转抛给用户（除非缺少外部密钥/账号或存在任务外不可逆破坏风险）。`,
           }
         : {}),
     });
@@ -684,6 +734,17 @@ async function handleToolCall(name, args = {}) {
   if (name === 'dsh_review_respond') {
     const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
     if (!sessionId) return toolResult('sessionId 不能为空。', true);
+    const storedMeta = lookupSessionMeta(sessionId, dataDir);
+    const sidecarProbe = storedMeta?.conversationId ? await probeSidecarHealth() : null;
+    const callback = sidecarProbe?.ok
+      ? {
+          url: `${sidecarProbe.endpoint.url}/dsh-event`,
+          token: sidecarProbe.endpoint.token,
+          conversationId: storedMeta.conversationId,
+          ...(storedMeta.repoRoot ? { repoPath: storedMeta.repoRoot } : {}),
+        }
+      : null;
+
     const res = await callBridge('/review/respond', {
       method: 'POST',
       body: {
@@ -694,14 +755,19 @@ async function handleToolCall(name, args = {}) {
         ...(Array.isArray(args.answers) ? { answers: args.answers } : {}),
         ...(typeof args.decision === 'string' && args.decision.trim() ? { decision: args.decision.trim() } : {}),
         ...(typeof args.replyText === 'string' && args.replyText.trim() ? { replyText: args.replyText.trim() } : {}),
+        ...(callback ? { callback } : {}),
       },
       timeoutMs: 15000,
     });
     const nextAfterSeq = Number.isSafeInteger(res.afterSeq) ? res.afterSeq : -1;
-    const storedMeta = lookupSessionMeta(sessionId, dataDir);
+    const pushActive = res.pushRegistered === true;
     return toolResult({
       ...res,
-      nextAction: `已提交决策给 DSH，请立即继续调用 dsh_review_wait(sessionId="${sessionId}", afterSeq=${nextAfterSeq}${storedMeta?.repoRoot ? `, repoPath="${storedMeta.repoRoot}"` : ''}) 等待评审完成。`,
+      deliveryMode: pushActive ? 'push' : 'wait',
+      pushActive,
+      nextAction: pushActive
+        ? `已提交决策给 DSH 并重新注册 Sidecar 推送回调。请不要调用 dsh_review_wait，直接结束本轮等待 DSH 下一次自动唤醒。`
+        : `已提交决策给 DSH，请立即继续调用 dsh_review_wait(sessionId="${sessionId}", afterSeq=${nextAfterSeq}${storedMeta?.repoRoot ? `, repoPath="${storedMeta.repoRoot}"` : ''}) 等待评审完成。`,
     });
   }
 

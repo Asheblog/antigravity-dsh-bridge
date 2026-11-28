@@ -7,12 +7,15 @@ import { fileURLToPath } from 'node:url';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DSH_PLUGIN_NAME = 'antigravity-dsh-bridge';
 const AGY_PLUGIN_NAME = 'dsh-code-review';
+const AGY_SIDECAR_KEY = 'dsh-code-review/notifier';
 
 export function parseArgs(argv) {
+  const agyPluginsDir = join(homedir(), '.gemini', 'config', 'plugins');
   const opts = {
     dshHome: process.env.DSH_HOME || join(homedir(), '.dsh'),
     dshProfile: 'desktop',
-    agyPluginsDir: join(homedir(), '.gemini', 'config', 'plugins'),
+    agyPluginsDir,
+    agyConfig: undefined,
     preset: undefined,
     provider: undefined,
     model: undefined,
@@ -33,6 +36,7 @@ export function parseArgs(argv) {
     if (arg === '--dsh-home') opts.dshHome = resolve(next());
     else if (arg === '--dsh-profile') opts.dshProfile = next();
     else if (arg === '--agy-plugins-dir') opts.agyPluginsDir = resolve(next());
+    else if (arg === '--agy-config') opts.agyConfig = resolve(next());
     else if (arg === '--preset') opts.preset = next();
     else if (arg === '--provider') opts.provider = next();
     else if (arg === '--model') opts.model = next();
@@ -46,6 +50,9 @@ export function parseArgs(argv) {
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
+  }
+  if (!opts.agyConfig) {
+    opts.agyConfig = join(dirname(opts.agyPluginsDir), 'config.json');
   }
   return opts;
 }
@@ -144,6 +151,32 @@ export function uninstallDshSide(opts) {
   return { uninstalled: true, profileDir };
 }
 
+function updateAgySidecarConfig(configPath, enable) {
+  if (!configPath) return { updated: false, reason: 'no_config_path' };
+  const parentDir = dirname(configPath);
+  if (!existsSync(configPath) && !existsSync(parentDir)) {
+    return { updated: false, reason: 'config_dir_missing', configPath };
+  }
+  let cfg = {};
+  if (existsSync(configPath)) {
+    const raw = readFileSync(configPath, 'utf8');
+    if (raw.trim()) {
+      cfg = JSON.parse(raw);
+    }
+  }
+  cfg.sidecars = cfg.sidecars && typeof cfg.sidecars === 'object' ? cfg.sidecars : {};
+  if (enable) {
+    const prev = cfg.sidecars[AGY_SIDECAR_KEY] && typeof cfg.sidecars[AGY_SIDECAR_KEY] === 'object'
+      ? cfg.sidecars[AGY_SIDECAR_KEY]
+      : {};
+    cfg.sidecars[AGY_SIDECAR_KEY] = { ...prev, enabled: true };
+  } else {
+    delete cfg.sidecars[AGY_SIDECAR_KEY];
+  }
+  writeFileSync(configPath, JSON.stringify(cfg, null, 2) + '\n', 'utf8');
+  return { updated: true, enabled: enable, configPath };
+}
+
 export function installAgySide(opts) {
   const srcDir = join(REPO_ROOT, 'antigravity-plugin');
   const targetDir = join(opts.agyPluginsDir, AGY_PLUGIN_NAME);
@@ -156,7 +189,7 @@ export function installAgySide(opts) {
   if (opts.reasoning) env.DSH_REVIEW_REASONING = opts.reasoning;
 
   if (opts.dryRun) {
-    return { dryRun: true, targetDir, serverScript, env };
+    return { dryRun: true, targetDir, serverScript, env, agyConfig: opts.agyConfig };
   }
 
   rmSync(targetDir, { recursive: true, force: true });
@@ -174,14 +207,16 @@ export function installAgySide(opts) {
   };
   writeFileSync(join(targetDir, 'mcp_config.json'), JSON.stringify(mcpConfig, null, 2) + '\n', 'utf8');
 
-  return { installed: true, targetDir, serverScript, env };
+  const sidecarConfig = updateAgySidecarConfig(opts.agyConfig, true);
+  return { installed: true, targetDir, serverScript, env, sidecarConfig };
 }
 
 export function uninstallAgySide(opts) {
   const targetDir = join(opts.agyPluginsDir, AGY_PLUGIN_NAME);
-  if (opts.dryRun) return { dryRun: true, targetDir };
+  if (opts.dryRun) return { dryRun: true, targetDir, agyConfig: opts.agyConfig };
   rmSync(targetDir, { recursive: true, force: true });
-  return { uninstalled: true, targetDir };
+  const sidecarConfig = updateAgySidecarConfig(opts.agyConfig, false);
+  return { uninstalled: true, targetDir, sidecarConfig };
 }
 
 export function runInstaller(argv = process.argv.slice(2)) {
@@ -190,7 +225,7 @@ export function runInstaller(argv = process.argv.slice(2)) {
     return {
       help: true,
       usage:
-        'node ./scripts/install.mjs [--dsh-home <dir>] [--dsh-profile desktop] [--agy-plugins-dir <dir>] [--preset deep-ptc] [--provider <p>] [--model <m>] [--reasoning xhigh] [--dsh-only] [--agy-only] [--uninstall] [--dry-run]',
+        'node ./scripts/install.mjs [--dsh-home <dir>] [--dsh-profile desktop] [--agy-plugins-dir <dir>] [--agy-config <path>] [--preset deep-ptc] [--provider <p>] [--model <m>] [--reasoning xhigh] [--dsh-only] [--agy-only] [--uninstall] [--dry-run]',
     };
   }
 

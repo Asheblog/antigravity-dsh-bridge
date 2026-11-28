@@ -25,17 +25,19 @@ Call `dsh_review_start`:
 - For a brand-new unrelated task in the same long Antigravity conversation, pass `newSession: true`.
 - For repeat reviews of the same task/branch, keep `newSession: false` (or pass the prior `sessionId`) to continue in the same DSH session context.
 
-## Step 3: Wait Through Subagents and Handle Autonomous Decisions
+## Step 3: Event Push Wakeup (Default) or `dsh_review_wait` Fallback
 
-Call `dsh_review_wait` with the returned `sessionId`, `afterSeq`, and `repoPath`:
+After `dsh_review_start` returns:
 
-- If `status === "running"`: DSH (or its subagents / background test jobs) is still working. Call `dsh_review_wait` again with the **same** `sessionId` and `afterSeq` until it settles.
-- If `status === "input_required"`: DSH popped a question (`ask_user_question` / `deep-ptc` `ask_user` card) or tool approval (`approval/request`). **Antigravity MUST make the engineering decision directly on behalf of the user** (preferring recommended / safe options aligned with the task goal), call `dsh_review_respond` with `sessionId`, `interactionId`, and `answers` / `decision` / `replyText`, and then resume `dsh_review_wait` with the returned `afterSeq`. Do **not** relay routine decisions back to the user unless external credentials/permissions are missing or an out-of-scope irreversible action is requested.
+- **Push Mode (`deliveryMode === "push"`)**: The `dsh-code-review/notifier` Sidecar is online and registered for this `conversationId`. Do **NOT** call `dsh_review_wait` in a polling loop. Briefly tell the user that DSH Code Review is running asynchronously with event push enabled, and end the turn — DSH will automatically wake this conversation via `agentapi send-message` as soon as it finishes or needs a decision.
+- **Wait Mode (`deliveryMode === "wait"`)**: Call `dsh_review_wait` with the returned `sessionId`, `afterSeq`, and `repoPath`:
+  - If `status === "running"`: DSH (or its subagents / background test jobs) is still working. Call `dsh_review_wait` again with the **same** `sessionId` and `afterSeq` until it settles.
+- **Autonomous Decisions (`input_required` via push or `dsh_review_wait`)**: DSH popped a question (`ask_user_question` / `deep-ptc` `ask_user` card) or tool approval (`approval/request`). **Antigravity MUST make the engineering decision directly on behalf of the user** (preferring recommended / safe options aligned with the task goal), call `dsh_review_respond` with `sessionId`, `interactionId`, and `answers` / `decision` / `replyText`, and then either wait for the next push wakeup (`deliveryMode === "push"`) or resume `dsh_review_wait` (`deliveryMode === "wait"`). Do **not** relay routine decisions back to the user unless external credentials/permissions are missing or an out-of-scope irreversible action is requested.
 - If launching DSH failed (e.g., UAC declined or executable not found), report the exact error to the user.
 
 ## Step 4: Verify Local/Remote Git State and Report
 
-Once `dsh_review_wait` returns `completed`:
+Once DSH completes (via Sidecar push wakeup or `dsh_review_wait` returning `completed`):
 
 1. Verify `postGit` or run `git status --short` and `git log -n 3 --oneline` in `repoPath`.
 2. Report clearly to the user:

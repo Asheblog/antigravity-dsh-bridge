@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discoverDshExecutable, ensureBridgeOnline, launchDshExecutable } from '../antigravity-plugin/scripts/dsh-launcher.mjs';
+import { createNotifierServer, formatPushMessage, resolveAgentApiInvocation } from '../antigravity-plugin/sidecars/notifier/notifier.mjs';
 
 const REPO_ROOT = join(import.meta.dirname, '..');
 const MCP_SCRIPT = join(REPO_ROOT, 'antigravity-plugin', 'scripts', 'mcp-server.mjs');
@@ -48,7 +49,16 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
 
     res.setHeader('Content-Type', 'application/json');
     if (req.method === 'GET' && req.url === '/health') {
-      res.end(JSON.stringify({ ok: true, pid: process.pid, version: '0.3.0', hasSubagents: true, hasJobs: true }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          pid: process.pid,
+          version: '0.5.0',
+          hasSubagents: true,
+          hasJobs: true,
+          supportsPushCallback: true,
+        }),
+      );
       return;
     }
     if (req.method === 'GET' && req.url === '/catalog') {
@@ -99,6 +109,7 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
           model: body.provider && body.model ? { provider: body.provider, model: body.model, reasoningEffort: body.reasoningEffort } : null,
           afterSeq,
           reused,
+          pushRegistered: Boolean(body.callback),
         }),
       );
       return;
@@ -137,6 +148,11 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
       return;
     }
     if (req.method === 'POST' && req.url === '/review/respond') {
+      const rememberedCb = calls
+        .slice()
+        .reverse()
+        .find((c) => c.url === '/review/start' && c.body?.callback)?.body?.callback;
+      const hasCb = Boolean(body.callback || rememberedCb);
       res.end(
         JSON.stringify({
           ok: true,
@@ -144,6 +160,7 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
           interactionId: body.interactionId || 'q-mock-1',
           sessionId: body.sessionId,
           afterSeq: 10,
+          pushRegistered: hasCb,
         }),
       );
       return;
@@ -268,7 +285,11 @@ test('MCP server supports MCP App resources/settings, strict per_task session is
 
   const { workDir } = createTempRepo(tempRoot);
   const bridge = await startMockBridge(endpointFile);
-  const env = { PLUGIN_DATA: dataDir, DSH_ANTIGRAVITY_ENDPOINT: endpointFile };
+  const env = {
+    PLUGIN_DATA: dataDir,
+    DSH_ANTIGRAVITY_ENDPOINT: endpointFile,
+    DSH_SIDECAR_ENDPOINT: join(tempRoot, 'offline-sidecar.json'),
+  };
   const mcp = startMcpClient(env);
 
   try {
@@ -435,6 +456,176 @@ test('MCP server supports MCP App resources/settings, strict per_task session is
     assert.equal(waitAfterRespond.status, 'completed');
   } finally {
     await mcp.close();
+    await bridge.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('notifier sidecar resolves agentapi, handles /dsh-event with dedup/truncation, and MCP enables push mode when sidecar is online', async () => {
+  const invLs = resolveAgentApiInvocation(
+    { ANTIGRAVITY_AGENTAPI_EXE: 'C:\\Program Files\\App\\language_server.exe' },
+    'win32',
+  );
+  assert.deepEqual(invLs, {
+    command: 'C:\\Program Files\\App\\language_server.exe',
+    prefixArgs: ['agentapi'],
+    shell: false,
+  });
+  assert.deepEqual(resolveAgentApiInvocation({}, 'win32'), {
+    command: 'agentapi.bat',
+    prefixArgs: [],
+    shell: true,
+  });
+  assert.deepEqual(resolveAgentApiInvocation({}, 'linux'), {
+    command: 'agentapi',
+    prefixArgs: [],
+    shell: false,
+  });
+
+  const longMsg = formatPushMessage({
+    event: 'completed',
+    sessionId: 's-long',
+    repoPath: '/repo',
+    cursor: 99,
+    finalText: 'A'.repeat(8000),
+    warnings: ['residual job active'],
+  });
+  assert.equal(longMsg.title, 'DSH Code Review 已完成');
+  assert.match(longMsg.content, /truncated/);
+  assert.match(longMsg.content, /residual job active/);
+
+  const tempRoot = mkdtempSync(join(tmpdir(), 'agy-dsh-sidecar-'));
+  const dataDir = join(tempRoot, 'plugin-data');
+  const bridgeEndpoint = join(tempRoot, 'endpoint.json');
+  const sidecarEndpoint = join(tempRoot, 'sidecar-endpoint.json');
+  mkdirSync(dataDir, { recursive: true });
+
+  const { workDir } = createTempRepo(tempRoot);
+  const bridge = await startMockBridge(bridgeEndpoint);
+  const sentMessages = [];
+  const notifier = await createNotifierServer({
+    endpointPath: sidecarEndpoint,
+    env: {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:45678',
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-123',
+      ANTIGRAVITY_AGENTAPI_EXE: 'C:\\App\\language_server.exe',
+    },
+    sendMessageFn: async (msg) => {
+      sentMessages.push(msg);
+      return { stdout: 'ok', stderr: '' };
+    },
+  });
+
+  const mcp = startMcpClient({
+    PLUGIN_DATA: dataDir,
+    DSH_ANTIGRAVITY_ENDPOINT: bridgeEndpoint,
+    DSH_SIDECAR_ENDPOINT: sidecarEndpoint,
+  });
+
+  try {
+    // 1. Notifier health + /dsh-event + eventId dedup
+    const unauthHealth = await fetch(`${notifier.endpoint.url}/health`);
+    assert.equal(unauthHealth.status, 401);
+
+    const healthRes = await fetch(`${notifier.endpoint.url}/health`, {
+      headers: { Authorization: `Bearer ${notifier.endpoint.token}` },
+    });
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.hasLsAddress, true);
+    assert.equal(healthJson.hasCsrfToken, true);
+
+    const pushEv1 = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${notifier.endpoint.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        eventId: 'evt-1',
+        event: 'input_required',
+        conversationId: 'conv-push',
+        sessionId: 'dsh-sess-101',
+        repoPath: workDir,
+        interaction: { interactionId: 'q-1', kind: 'question', questions: [{ id: 'q1', question: 'Confirm?' }] },
+      }),
+    });
+    assert.equal(pushEv1.status, 200);
+    assert.equal(sentMessages.length, 1);
+    assert.equal(sentMessages[0].title, 'DSH Code Review 需要决策');
+    assert.match(sentMessages[0].content, /dsh_review_respond/);
+
+    const pushEvDup = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${notifier.endpoint.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        eventId: 'evt-1',
+        event: 'input_required',
+        conversationId: 'conv-push',
+        sessionId: 'dsh-sess-101',
+      }),
+    });
+    const dupJson = await pushEvDup.json();
+    assert.equal(dupJson.duplicate, true);
+    assert.equal(sentMessages.length, 1);
+
+    // 2. MCP dsh_health reports sidecar online
+    await mcp.call('initialize', { protocolVersion: '2025-03-26' });
+    const mcpHealth = JSON.parse(
+      (await mcp.call('tools/call', { name: 'dsh_health', arguments: {} })).result.content[0].text,
+    );
+    assert.equal(mcpHealth.sidecar.ok, true);
+
+    // 3. MCP dsh_review_start enables Push Mode automatically when sidecar & conversationId exist
+    const startPush = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Push task', conversationId: 'conv-push' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(startPush.deliveryMode, 'push');
+    assert.equal(startPush.pushActive, true);
+    assert.equal(startPush.pushRegistered, true);
+    assert.match(startPush.nextAction, /不要调用 dsh_review_wait/);
+
+    const startCall = bridge.calls.findLast((c) => c.url === '/review/start');
+    assert.equal(startCall.body.callback.conversationId, 'conv-push');
+    assert.equal(startCall.body.callback.url, `${notifier.endpoint.url}/dsh-event`);
+
+    // 4. dsh_review_respond re-arms push callback automatically
+    const respondPush = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_respond',
+          arguments: { sessionId: startPush.sessionId, interactionId: 'q-1', replyText: 'Proceed' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(respondPush.deliveryMode, 'push');
+    assert.equal(respondPush.pushActive, true);
+    assert.match(respondPush.nextAction, /不要调用 dsh_review_wait/);
+
+    // 5. Explicit waitMode: 'wait' bypasses push cleanly
+    const forcedWait = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Wait task', conversationId: 'conv-push', waitMode: 'wait' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(forcedWait.deliveryMode, 'wait');
+    assert.equal(forcedWait.pushActive, false);
+    assert.equal(forcedWait.pushUnavailableReason, 'forced_wait');
+  } finally {
+    await mcp.close();
+    await notifier.close();
     await bridge.close();
     rmSync(tempRoot, { recursive: true, force: true });
   }

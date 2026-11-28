@@ -58,6 +58,7 @@ function createMockHarness() {
 
   let customWaitHandler = null;
   let customSubagentHandler = null;
+  let customSubagentManager = null;
   const listeners = new Map();
 
   return {
@@ -213,6 +214,7 @@ function createMockHarness() {
       if (serviceName === 'jobs') return { list: (id) => jobsState.get(id) ?? [] };
       if (serviceName === 'subagents') {
         return {
+          ...(customSubagentManager ? { manager: customSubagentManager } : {}),
           waitForTreeWork: async (agent) => (customSubagentHandler ? await customSubagentHandler(agent) : false),
         };
       }
@@ -223,6 +225,9 @@ function createMockHarness() {
     },
     setSubagentHandler(fn) {
       customSubagentHandler = fn;
+    },
+    setSubagentManager(mgr) {
+      customSubagentManager = mgr;
     },
     setJobs(sessionId, list) {
       jobsState.set(sessionId, list);
@@ -535,4 +540,189 @@ test('bridge intercepts managed session questions/approvals & deep-ptc question 
   }
 
   rmSync(tempRoot, { recursive: true, force: true });
+});
+
+test('bridge ignores idle resident subagents, settles residual activeJobs after grace period, and pushes callbacks to loopback notifier', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'antigravity-dsh-push-'));
+  const repo = join(tempRoot, 'repo');
+  const endpointPath = join(tempRoot, 'endpoint.json');
+  mkdirSync(repo, { recursive: true });
+
+  const ctx = createMockHarness();
+  const bridge = await createBridgeServer(ctx, {
+    endpointPath,
+    settleMs: 15,
+    pollSliceMs: 20,
+    activeJobsGraceMs: 60,
+  });
+
+  // Mock loopback Sidecar notifier receiver
+  const deliveredEvents = [];
+  const notifierToken = 'notifier-secret';
+  const notifierServer = (await import('node:http')).default.createServer(async (req, res) => {
+    assert.equal(req.headers.authorization, `Bearer ${notifierToken}`);
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    deliveredEvents.push(payload);
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ok: true, delivered: true }));
+  });
+  await new Promise((r) => notifierServer.listen(0, '127.0.0.1', r));
+  const notifierPort = notifierServer.address().port;
+
+  try {
+    // 1. Reject non-loopback callback URL
+    const badCb = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Bad callback',
+      callback: { url: 'https://example.com/hook', token: 't', conversationId: 'conv-bad' },
+    });
+    assert.equal(badCb.status, 400);
+    assert.equal(badCb.json.code, 'INVALID_CALLBACK');
+
+    // 2. Idle local resident subagent must NOT hang completion, whereas running subagent is awaited
+    const startSub = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Check resident subagents',
+    });
+    const subSid = startSub.json.sessionId;
+    const subAgent = ctx.agents.get(subSid);
+    const neverSettled = new Promise(() => {});
+    const residentMap = new Map();
+    const childIdle = {
+      root: subAgent,
+      kind: 'local',
+      handle: { agent: { status: 'idle', inbox: { nextTurn: [], nextStep: [] }, whenIdle: async () => {} } },
+      result: { promise: neverSettled },
+    };
+    residentMap.set('child-idle', childIdle);
+    ctx.setSubagentManager({
+      materializations: new Set(),
+      resident: residentMap,
+    });
+    subAgent.session.pushEvent({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'Idle resident did not hang.' }] } },
+    });
+    subAgent.session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+
+    const waitSub = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: subSid,
+      afterSeq: startSub.json.afterSeq,
+      timeoutMs: 2000,
+    });
+    assert.equal(waitSub.status, 200);
+    assert.equal(waitSub.json.status, 'completed');
+    assert.equal(waitSub.json.finalText, 'Idle resident did not hang.');
+    ctx.setSubagentManager(null);
+
+    // 3. Residual activeJobs with final output settles after activeJobsGraceMs
+    const startJob = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Check residual job',
+    });
+    const jobSid = startJob.json.sessionId;
+    const jobAgent = ctx.agents.get(jobSid);
+    ctx.setJobs(jobSid, [{ id: 'dev-srv', status: 'running', command: 'npm run dev' }]);
+    jobAgent.session.pushEvent({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'Done with residual dev server.' }] } },
+    });
+    jobAgent.session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+
+    const waitJobs = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: jobSid,
+      afterSeq: startJob.json.afterSeq,
+      timeoutMs: 2000,
+    });
+    assert.equal(waitJobs.status, 200);
+    assert.equal(waitJobs.json.status, 'completed');
+    assert.equal(waitJobs.json.finalText, 'Done with residual dev server.');
+    assert.equal(waitJobs.json.activeJobs.length, 1);
+    assert.ok(Array.isArray(waitJobs.json.warnings) && waitJobs.json.warnings[0].includes('background job'));
+
+    // 4. Push callback delivers input_required -> /review/respond re-arms -> completed
+    ctx.setWaitHandler(async (_req, signal) => {
+      await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')), { once: true });
+      });
+    });
+
+    const startPush = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Review with push',
+      callback: {
+        url: `http://127.0.0.1:${notifierPort}/dsh-event`,
+        token: notifierToken,
+        conversationId: 'conv-push-1',
+        repoPath: repo,
+      },
+    });
+    assert.equal(startPush.status, 200);
+    assert.equal(startPush.json.pushRegistered, true);
+    const pushSid = startPush.json.sessionId;
+    const pushAgent = ctx.agents.get(pushSid);
+
+    const qPromise = ctx.waterfall(
+      'user-questions/request',
+      { agent: pushAgent, questions: [{ id: 'q_push', question: 'Proceed push?', options: [{ label: 'Yes' }] }] },
+      async () => {
+        throw new Error('Unexpected fallback');
+      },
+    );
+
+    const deadline1 = Date.now() + 3000;
+    while (deliveredEvents.length < 1 && Date.now() < deadline1) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(deliveredEvents.length, 1);
+    assert.equal(deliveredEvents[0].event, 'input_required');
+    assert.equal(deliveredEvents[0].conversationId, 'conv-push-1');
+    assert.equal(deliveredEvents[0].interaction.kind, 'question');
+
+    let releaseCompletion;
+    const holdCompletion = new Promise((r) => {
+      releaseCompletion = r;
+    });
+    ctx.setWaitHandler(async (_req, signal) => {
+      await Promise.race([
+        holdCompletion,
+        new Promise((_resolve, reject) => {
+          signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')), { once: true });
+        }),
+      ]);
+      return { reason: 'idle', state: { cursor: pushAgent.session.seq - 1, pendingInput: [] }, output: { messages: [] } };
+    });
+
+    const respondPush = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/respond', {
+      sessionId: pushSid,
+      interactionId: deliveredEvents[0].interaction.interactionId,
+      answers: [{ id: 'q_push', selected: ['Yes'] }],
+    });
+    assert.equal(respondPush.status, 200);
+    assert.equal(respondPush.json.pushRegistered, true);
+    await qPromise;
+
+    pushAgent.session.pushEvent({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'Push review done!' }] } },
+    });
+    pushAgent.session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+    ctx.setWaitHandler(null);
+    releaseCompletion();
+
+    const deadline2 = Date.now() + 3000;
+    while (deliveredEvents.length < 2 && Date.now() < deadline2) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(deliveredEvents.length, 2);
+    assert.equal(deliveredEvents[1].event, 'completed');
+    assert.equal(deliveredEvents[1].conversationId, 'conv-push-1');
+    assert.equal(deliveredEvents[1].finalText, 'Push review done!');
+  } finally {
+    await bridge.close();
+    await new Promise((r) => notifierServer.close(r));
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
 });

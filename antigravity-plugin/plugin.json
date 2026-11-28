@@ -1,7 +1,7 @@
 {
   "name": "dsh-code-review",
   "displayName": "DSH Code Review",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "On-demand MCP integration, interactive settings UI, and global coding-completion rule to run DeepSeek Harness Desktop code review, fix, main-branch merge, and push.",
   "suggestedPrompts": [
     "提交当前分支改动并调用 DSH 进行代码评审、修复并合并推送主分支",

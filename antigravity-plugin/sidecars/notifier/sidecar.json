@@ -1,0 +1,10 @@
+{
+  "display_name": "DSH Review Notifier",
+  "description": "Receives completion and decision callbacks from DeepSeek Harness Desktop and wakes the originating Antigravity conversation via agentapi send-message.",
+  "command": "node",
+  "args": ["notifier.mjs"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always"
+}
