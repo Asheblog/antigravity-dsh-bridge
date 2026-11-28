@@ -4,6 +4,19 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
+export const VALID_REUSE_POLICIES = ['per_task', 'per_branch', 'always_new'];
+
+export const DEFAULT_SETTINGS = Object.freeze({
+  preset: '',
+  provider: '',
+  model: '',
+  reasoningEffort: '',
+  permissionPreset: 'danger-full-access',
+  autoMergePush: true,
+  autoLaunch: true,
+  sessionReusePolicy: 'per_task',
+});
+
 export function getDataDir() {
   return process.env.PLUGIN_DATA || join(homedir(), '.gemini', 'config', 'plugin-data', 'dsh-code-review');
 }
@@ -138,39 +151,122 @@ function writeJsonAtomic(filePath, data) {
   renameSync(tmpFile, filePath);
 }
 
+// ── Settings store ──────────────────────────────────────────────────────────
+
+export function settingsFilePath(dataDir = getDataDir()) {
+  return join(dataDir, 'settings.json');
+}
+
+function sanitizeSettings(raw, base = DEFAULT_SETTINGS) {
+  const str = (key) => {
+    if (raw[key] === undefined) return base[key];
+    return typeof raw[key] === 'string' ? raw[key].trim() : base[key];
+  };
+  const bool = (key) => {
+    if (raw[key] === undefined) return base[key];
+    return typeof raw[key] === 'boolean' ? raw[key] : base[key];
+  };
+  const policy =
+    typeof raw.sessionReusePolicy === 'string' && VALID_REUSE_POLICIES.includes(raw.sessionReusePolicy.trim())
+      ? raw.sessionReusePolicy.trim()
+      : base.sessionReusePolicy;
+
+  const provider = str('provider');
+  const model = str('model');
+
+  return {
+    preset: str('preset'),
+    provider: provider && model ? provider : '',
+    model: provider && model ? model : '',
+    reasoningEffort: str('reasoningEffort'),
+    permissionPreset: str('permissionPreset') || 'danger-full-access',
+    autoMergePush: bool('autoMergePush'),
+    autoLaunch: bool('autoLaunch'),
+    sessionReusePolicy: policy,
+  };
+}
+
+export function loadSettings(dataDir = getDataDir()) {
+  const stored = readJsonFile(settingsFilePath(dataDir), {});
+  return sanitizeSettings(stored, DEFAULT_SETTINGS);
+}
+
+export function saveSettings(partial = {}, dataDir = getDataDir()) {
+  const current = loadSettings(dataDir);
+  const next = sanitizeSettings(partial, current);
+  writeJsonAtomic(settingsFilePath(dataDir), {
+    ...next,
+    updatedAt: new Date().toISOString(),
+  });
+  return next;
+}
+
+// ── Session scoping store ───────────────────────────────────────────────────
+
 export function sessionsFilePath(dataDir = getDataDir()) {
   return join(dataDir, 'sessions.json');
 }
 
 export function loadSessions(dataDir = getDataDir()) {
-  return readJsonFile(sessionsFilePath(dataDir), { byConvRepo: {}, byRepo: {}, bySessionId: {} });
+  const raw = readJsonFile(sessionsFilePath(dataDir), {});
+  return {
+    byConvRepoBranch: raw.byConvRepoBranch && typeof raw.byConvRepoBranch === 'object' ? raw.byConvRepoBranch : {},
+    byRepoBranch: raw.byRepoBranch && typeof raw.byRepoBranch === 'object' ? raw.byRepoBranch : {},
+    bySessionId: raw.bySessionId && typeof raw.bySessionId === 'object' ? raw.bySessionId : {},
+  };
 }
 
 export function saveSessions(data, dataDir = getDataDir()) {
   writeJsonAtomic(sessionsFilePath(dataDir), data);
 }
 
-export function resolveStoredSessionId({ conversationId, repoKey }, dataDir = getDataDir()) {
+/**
+ * Resolve stored DSH session ID according to sessionReusePolicy:
+ * - always_new: never reuse automatically
+ * - per_task (default): reuse ONLY when both conversationId and branch match the exact same task
+ * - per_branch: check exact task key first, then fall back to repo+branch
+ */
+export function resolveStoredSessionId({ conversationId, repoKey, branch, policy = 'per_task' }, dataDir = getDataDir()) {
+  if (policy === 'always_new') return null;
+  if (!repoKey || !branch) return null;
+
   const store = loadSessions(dataDir);
   if (conversationId) {
-    const convKey = `${conversationId}|${repoKey}`;
-    if (store.byConvRepo?.[convKey]?.sessionId) return store.byConvRepo[convKey].sessionId;
+    const taskKey = `${conversationId}|${repoKey}|${branch}`;
+    const exact = store.byConvRepoBranch[taskKey]?.sessionId;
+    if (exact) return exact;
   }
-  return store.byRepo?.[repoKey]?.sessionId ?? null;
+
+  if (policy === 'per_branch') {
+    const branchKey = `${repoKey}|${branch}`;
+    return store.byRepoBranch[branchKey]?.sessionId ?? null;
+  }
+
+  return null;
 }
 
-export function recordSessionMapping({ conversationId, repoKey, repoRoot, branch, sessionId }, dataDir = getDataDir()) {
+export function recordSessionMapping(
+  { conversationId, repoKey, repoRoot, branch, sessionId, taskSummary },
+  dataDir = getDataDir(),
+) {
   const store = loadSessions(dataDir);
   const now = new Date().toISOString();
-  const entry = { sessionId, repoKey, repoRoot, branch: branch || null, updatedAt: now };
-  store.byRepo = store.byRepo || {};
-  store.byConvRepo = store.byConvRepo || {};
-  store.bySessionId = store.bySessionId || {};
-  store.byRepo[repoKey] = entry;
-  if (conversationId) {
-    store.byConvRepo[`${conversationId}|${repoKey}`] = entry;
-  }
+  const safeBranch = branch || 'HEAD';
+  const entry = {
+    sessionId,
+    repoKey,
+    repoRoot,
+    branch: safeBranch,
+    conversationId: conversationId || null,
+    taskSummary: typeof taskSummary === 'string' ? taskSummary.slice(0, 140) : null,
+    updatedAt: now,
+  };
+
   store.bySessionId[sessionId] = entry;
+  store.byRepoBranch[`${repoKey}|${safeBranch}`] = entry;
+  if (conversationId) {
+    store.byConvRepoBranch[`${conversationId}|${repoKey}|${safeBranch}`] = entry;
+  }
   saveSessions(store, dataDir);
   return entry;
 }
@@ -178,4 +274,31 @@ export function recordSessionMapping({ conversationId, repoKey, repoRoot, branch
 export function lookupSessionMeta(sessionId, dataDir = getDataDir()) {
   const store = loadSessions(dataDir);
   return store.bySessionId?.[sessionId] ?? null;
+}
+
+export function listSessionMappings(dataDir = getDataDir()) {
+  const store = loadSessions(dataDir);
+  return Object.values(store.bySessionId).sort((a, b) =>
+    String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')),
+  );
+}
+
+export function clearSessionMappings({ sessionId, all = false } = {}, dataDir = getDataDir()) {
+  if (all) {
+    const empty = { byConvRepoBranch: {}, byRepoBranch: {}, bySessionId: {} };
+    saveSessions(empty, dataDir);
+    return [];
+  }
+  if (!sessionId) return listSessionMappings(dataDir);
+
+  const store = loadSessions(dataDir);
+  delete store.bySessionId[sessionId];
+  for (const [k, v] of Object.entries(store.byConvRepoBranch)) {
+    if (v?.sessionId === sessionId) delete store.byConvRepoBranch[k];
+  }
+  for (const [k, v] of Object.entries(store.byRepoBranch)) {
+    if (v?.sessionId === sessionId) delete store.byRepoBranch[k];
+  }
+  saveSessions(store, dataDir);
+  return listSessionMappings(dataDir);
 }

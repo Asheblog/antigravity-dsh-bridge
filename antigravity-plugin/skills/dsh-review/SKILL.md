@@ -14,17 +14,16 @@ Use this workflow after completing a code development task in a Git repository (
 1. Check `git status --short --branch` and recent commits in the target repository.
 2. Ensure all intended changes are committed to the current working branch (`dsh_review_start` rejects dirty working trees by default).
 
-## Step 2: Start or Continue DSH Review (Auto-Discovers & Auto-Launches DSH)
+## Step 2: Start or Continue DSH Review
 
 Call `dsh_review_start`:
 
 - `repoPath`: repository root path.
 - `taskSummary`: concise summary of what was implemented, modified files, and checks already run.
-- `conversationId`: current Antigravity conversation ID when available.
-- Uses DSH Desktop's active default preset/model unless overridden via parameters or `DSH_REVIEW_PRESET` / `DSH_REVIEW_PROVIDER` / `DSH_REVIEW_MODEL` / `DSH_REVIEW_REASONING`.
-  - If the user asked not to push to remote yet, set `autoMergePush: false`.
-  - If DeepSeek Harness Desktop is offline, `dsh_review_start` automatically locates `DeepSeek Harness.exe` and launches it before starting the review.
-- For repeat reviews on the same task/repo, **keep `newSession: false`** (or pass the prior `sessionId`) so DSH continues in the exact same conversation context.
+- `conversationId`: **always pass the current Antigravity conversation ID** so sessions stay isolated per task (`per_task` default: `conversationId + repo + branch`).
+- Leave `preset`, `provider`, `model`, `reasoningEffort`, `autoMergePush`, and `autoLaunch` unset unless explicitly overridden in this turn, so the user's saved **DSH Review Settings** UI preferences apply automatically.
+- For a brand-new unrelated task in the same long Antigravity conversation, pass `newSession: true`.
+- For repeat reviews of the same task/branch, keep `newSession: false` (or pass the prior `sessionId`) to continue in the same DSH session context.
 
 ## Step 3: Wait Through Subagents and Background Jobs
 
@@ -43,3 +42,7 @@ Once `dsh_review_wait` returns `completed`:
    - **发现的问题**：DSH 评审发现的问题清单（或确认无问题）。
    - **所做修复与验证**：DSH 修复了哪些文件、运行了哪些测试/校验。
    - **合并与推送结果**：合并到了哪个主分支、推送后的最新 commit SHA（确认生产服务器可直接 `git pull`）。
+
+## Configuring Preferences
+
+To change the review preset, model, reasoning effort, permissions, auto-merge-push, auto-launch, or session reuse policy—or to clear bound DSH sessions—open **DSH Review Settings** from the Antigravity sidebar / side pane `+` menu, or call `dsh_settings_ui`.

@@ -37,6 +37,7 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
   const token = 'test-secret-token';
   const calls = [];
   let seq = 0;
+  let sessionCounter = 100;
 
   const server = http.createServer(async (req, res) => {
     assert.equal(req.headers.authorization, `Bearer ${token}`);
@@ -47,12 +48,46 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
 
     res.setHeader('Content-Type', 'application/json');
     if (req.method === 'GET' && req.url === '/health') {
-      res.end(JSON.stringify({ ok: true, pid: process.pid, version: '0.2.0', hasSubagents: true, hasJobs: true }));
+      res.end(JSON.stringify({ ok: true, pid: process.pid, version: '0.3.0', hasSubagents: true, hasJobs: true }));
+      return;
+    }
+    if (req.method === 'GET' && req.url === '/catalog') {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          defaultPreset: 'deep-ptc',
+          presets: [
+            { id: 'standard', name: 'Standard', isDefault: false },
+            { id: 'deep-ptc', name: 'Deep PTC', isDefault: true },
+          ],
+          permissionPresets: [
+            { id: 'danger-full-access', name: 'danger-full-access' },
+            { id: 'workspace-write', name: 'workspace-write' },
+          ],
+          models: {
+            default: { provider: 'default-gw', model: 'default-m', reasoningEffort: 'medium' },
+            groups: [
+              {
+                id: 'my-provider',
+                name: 'My Provider',
+                models: [
+                  {
+                    id: 'my-model',
+                    name: 'My Model',
+                    reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'xhigh', name: 'XHigh' }] },
+                  },
+                ],
+              },
+            ],
+            failures: [],
+          },
+        }),
+      );
       return;
     }
     if (req.method === 'POST' && req.url === '/review/start') {
       const reused = Boolean(body.sessionId && !body.newSession);
-      const sessionId = reused ? body.sessionId : 'dsh-sess-100';
+      const sessionId = reused ? body.sessionId : `dsh-sess-${++sessionCounter}`;
       const afterSeq = seq++;
       res.end(
         JSON.stringify({
@@ -139,7 +174,7 @@ function startMcpClient(env) {
   };
 }
 
-test('discoverDshExecutable resolves env, PATH dsh.cmd, and shim paths', () => {
+test('discoverDshExecutable resolves env and PATH dsh.cmd paths', () => {
   const envHit = discoverDshExecutable({
     platform: 'win32',
     env: { DSH_DESKTOP_EXE: 'X:\\Custom\\DeepSeek Harness.exe' },
@@ -194,7 +229,7 @@ test('launchDshExecutable falls back from EACCES & ensureBridgeOnline polls unti
   }
 });
 
-test('MCP server exposes 5 tools, respects env preset/model overrides, reuses sessions, and flushes on EOF', async () => {
+test('MCP server supports MCP App resources/settings, strict per_task session isolation, and policy switching', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'agy-dsh-mcp-'));
   const dataDir = join(tempRoot, 'plugin-data');
   const endpointFile = join(tempRoot, 'endpoint.json');
@@ -202,47 +237,130 @@ test('MCP server exposes 5 tools, respects env preset/model overrides, reuses se
 
   const { workDir } = createTempRepo(tempRoot);
   const bridge = await startMockBridge(endpointFile);
-  const env = {
-    PLUGIN_DATA: dataDir,
-    DSH_ANTIGRAVITY_ENDPOINT: endpointFile,
-    DSH_REVIEW_PRESET: 'deep-ptc',
-    DSH_REVIEW_PROVIDER: 'my-provider',
-    DSH_REVIEW_MODEL: 'my-model',
-    DSH_REVIEW_REASONING: 'xhigh',
-  };
+  const env = { PLUGIN_DATA: dataDir, DSH_ANTIGRAVITY_ENDPOINT: endpointFile };
   const mcp = startMcpClient(env);
 
   try {
-    const toolsRes = await mcp.call('tools/list', {});
-    assert.deepEqual(
-      toolsRes.result.tools.map((t) => t.name),
-      ['dsh_health', 'dsh_review_start', 'dsh_review_wait', 'dsh_review_messages', 'dsh_review_cancel'],
-    );
+    const initRes = await mcp.call('initialize', { protocolVersion: '2025-03-26' });
+    assert.ok(initRes.result.capabilities.resources);
+    assert.ok(initRes.result.capabilities.tools);
+
+    // 1. MCP App resource & UI tools
+    const resList = await mcp.call('resources/list', {});
+    assert.equal(resList.result.resources[0].uri, 'ui://dsh-code-review/settings.html');
+    const resRead = await mcp.call('resources/read', { uri: 'ui://dsh-code-review/settings.html' });
+    assert.equal(resRead.result.contents[0].mimeType, 'text/html;profile=mcp-app');
+    assert.match(resRead.result.contents[0].text, /DSH Review Settings/);
+
+    const uiRes = await mcp.call('tools/call', { name: 'dsh_settings_ui', arguments: {} });
+    assert.equal(uiRes.result.structuredContent.catalog.defaultPreset, 'deep-ptc');
+    assert.equal(uiRes.result.structuredContent.settings.sessionReusePolicy, 'per_task');
+
+    // Save settings via app tool -> subsequent dsh_review_start uses them automatically
+    const saveRes = await mcp.call('tools/call', {
+      name: 'dsh_app_save_settings',
+      arguments: {
+        preset: 'deep-ptc',
+        provider: 'my-provider',
+        model: 'my-model',
+        reasoningEffort: 'xhigh',
+        sessionReusePolicy: 'per_task',
+      },
+    });
+    assert.equal(saveRes.result.structuredContent.settings.model, 'my-model');
 
     writeFileSync(join(workDir, 'app.js'), 'export const v = 1;\n', 'utf8');
     git(workDir, ['add', '.']);
     git(workDir, ['commit', '-m', 'feat: add app.js']);
 
-    const start1 = await mcp.call('tools/call', {
-      name: 'dsh_review_start',
-      arguments: { repoPath: workDir, taskSummary: 'Add app.js', conversationId: 'conv-1' },
-    });
-    const s1 = JSON.parse(start1.result.content[0].text);
-    assert.equal(s1.reused, false);
-    assert.equal(s1.preset, 'deep-ptc');
-    assert.deepEqual(s1.model, { provider: 'my-provider', model: 'my-model', reasoningEffort: 'xhigh' });
+    // 2. Conv-1 on feat/demo gets session 101, and repeat review in Conv-1 reuses 101
+    const c1r1 = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Task 1', conversationId: 'conv-1' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(c1r1.sessionId, 'dsh-sess-101');
+    assert.equal(c1r1.reused, false);
+    assert.equal(c1r1.preset, 'deep-ptc');
+    assert.deepEqual(c1r1.model, { provider: 'my-provider', model: 'my-model', reasoningEffort: 'xhigh' });
 
-    const wait1 = await mcp.call('tools/call', {
-      name: 'dsh_review_wait',
-      arguments: { sessionId: s1.sessionId, afterSeq: s1.afterSeq, repoPath: workDir },
-    });
-    assert.equal(JSON.parse(wait1.result.content[0].text).status, 'completed');
+    const c1r2 = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Task 1 followup', conversationId: 'conv-1' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(c1r2.sessionId, 'dsh-sess-101');
+    assert.equal(c1r2.reused, true);
 
-    const start2 = await mcp.call('tools/call', {
-      name: 'dsh_review_start',
-      arguments: { repoPath: workDir, taskSummary: 'Followup', conversationId: 'conv-1' },
+    // 3. DIFFERENT task (conv-2) in the EXACT SAME workspace & branch MUST get a NEW session (102)!
+    const c2r1 = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Task 2', conversationId: 'conv-2' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(c2r1.sessionId, 'dsh-sess-102');
+    assert.equal(c2r1.reused, false);
+
+    // 4. Omitting conversationId under per_task MUST also get a NEW session (103)!
+    const noConv = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Ad-hoc task' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(noConv.sessionId, 'dsh-sess-103');
+    assert.equal(noConv.reused, false);
+
+    // 5. Switching branch in conv-1 MUST get a NEW session (104)!
+    git(workDir, ['checkout', '-b', 'feat/second']);
+    const c1Branch2 = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Task 1b', conversationId: 'conv-1' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(c1Branch2.sessionId, 'dsh-sess-104');
+    assert.equal(c1Branch2.reused, false);
+
+    // 6. always_new never reuses even in same conv+branch
+    await mcp.call('tools/call', {
+      name: 'dsh_app_save_settings',
+      arguments: { sessionReusePolicy: 'always_new' },
     });
-    assert.equal(JSON.parse(start2.result.content[0].text).reused, true);
+    const alwaysNew = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Task 1b repeat', conversationId: 'conv-1' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(alwaysNew.sessionId, 'dsh-sess-105');
+    assert.equal(alwaysNew.reused, false);
+
+    // 7. Clear session mappings via app tool
+    const clearedOne = (
+      await mcp.call('tools/call', { name: 'dsh_app_clear_sessions', arguments: { sessionId: 'dsh-sess-101' } })
+    ).result.structuredContent.sessions;
+    assert.ok(!clearedOne.some((s) => s.sessionId === 'dsh-sess-101'));
+
+    const clearedAll = (
+      await mcp.call('tools/call', { name: 'dsh_app_clear_sessions', arguments: { all: true } })
+    ).result.structuredContent.sessions;
+    assert.equal(clearedAll.length, 0);
   } finally {
     await mcp.close();
     await bridge.close();

@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 export const name = 'antigravity-dsh-bridge';
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'sessions', 'llm'];
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 
 function dshHome() {
@@ -215,6 +215,77 @@ export async function createBridgeServer(ctx, options = {}) {
       hasJobs: Boolean(ctx.get?.('jobs')),
       hasAgentPresets: Boolean(ctx.get?.('agentPresets')),
       hasPermissionPresets: Boolean(ctx.get?.('permissionPresets')),
+    });
+  }
+
+  async function handleCatalog(_req, res) {
+    let models = { default: null, routableProviders: [], groups: [], failures: [] };
+    if (typeof ctx.sessionController?.modelCatalog === 'function') {
+      try {
+        const raw = await ctx.sessionController.modelCatalog();
+        if (raw && typeof raw === 'object') {
+          models = {
+            default: raw.default ?? null,
+            routableProviders: Array.isArray(raw.routableProviders) ? raw.routableProviders : [],
+            groups: Array.isArray(raw.groups) ? raw.groups : [],
+            failures: Array.isArray(raw.failures) ? raw.failures : [],
+          };
+        }
+      } catch (err) {
+        models.failures = [{ id: 'catalog', name: 'modelCatalog', message: err instanceof Error ? err.message : String(err) }];
+      }
+    }
+
+    let presets = [];
+    let defaultPreset = null;
+    const agentPresets = ctx.get?.('agentPresets');
+    if (agentPresets) {
+      defaultPreset = agentPresets.defaultId ?? null;
+      if (typeof agentPresets.list === 'function') {
+        try {
+          const list = await agentPresets.list();
+          if (Array.isArray(list)) {
+            presets = list.map((p) => ({
+              id: p.id,
+              name: p.name ?? p.id,
+              ...(p.description ? { description: p.description } : {}),
+              isDefault: p.id === defaultPreset,
+              ...(p.broken ? { broken: p.broken } : {}),
+            }));
+          }
+        } catch {
+          /* ignore preset list errors */
+        }
+      }
+    }
+
+    let permissionPresets = [
+      { id: 'danger-full-access', name: 'danger-full-access' },
+      { id: 'workspace-write', name: 'workspace-write' },
+      { id: 'read-only', name: 'read-only' },
+    ];
+    const ppService = ctx.get?.('permissionPresets');
+    if (ppService && typeof ppService.list === 'function') {
+      try {
+        const rawPp = await ppService.list();
+        if (Array.isArray(rawPp) && rawPp.length > 0) {
+          permissionPresets = rawPp.map((item) =>
+            typeof item === 'string'
+              ? { id: item, name: item }
+              : { id: item.id ?? item.name, name: item.name ?? item.id },
+          );
+        }
+      } catch {
+        /* fallback to standard permission presets */
+      }
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      models,
+      presets,
+      defaultPreset,
+      permissionPresets,
     });
   }
 
@@ -655,6 +726,7 @@ export async function createBridgeServer(ctx, options = {}) {
 
       const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       if (req.method === 'GET' && reqUrl.pathname === '/health') return await handleHealth(req, res);
+      if (req.method === 'GET' && reqUrl.pathname === '/catalog') return await handleCatalog(req, res);
       if (req.method === 'GET' && reqUrl.pathname === '/sessions') return await handleSessions(reqUrl, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/start') return await handleReviewStart(req, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/wait') return await handleReviewWait(req, res);

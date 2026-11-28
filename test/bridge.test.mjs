@@ -91,6 +91,32 @@ function createMockHarness() {
       selectModelCalls: 0,
       promptCalls: 0,
       cancelled: [],
+      async modelCatalog() {
+        return {
+          default: { ...globalDefaultModel },
+          routableProviders: ['default-provider', 'custom-gw'],
+          groups: [
+            {
+              id: 'custom-gw',
+              name: 'Custom GW',
+              models: [
+                {
+                  id: 'custom-model',
+                  name: 'Custom Model',
+                  reasoning: {
+                    efforts: [
+                      { id: 'off', name: 'Off' },
+                      { id: 'xhigh', name: 'XHigh' },
+                    ],
+                    defaultEffort: 'xhigh',
+                  },
+                },
+              ],
+            },
+          ],
+          failures: [],
+        };
+      },
       async list() {
         return {
           items: [...sessions.values()].map((a) => ({
@@ -137,7 +163,16 @@ function createMockHarness() {
       },
     },
     get(serviceName) {
-      if (serviceName === 'agentPresets') return { presetForSession: (s) => s.header.agentPreset };
+      if (serviceName === 'agentPresets') {
+        return {
+          defaultId: 'deep-ptc',
+          list: async () => [
+            { id: 'standard', name: 'Standard' },
+            { id: 'deep-ptc', name: 'Deep PTC' },
+          ],
+          presetForSession: (s) => s.header.agentPreset,
+        };
+      }
       if (serviceName === 'permissionPresets') {
         return {
           resolve: (p) => p,
@@ -199,6 +234,14 @@ test('bridge handles auth, default preset/model, explicit pinning without mutati
   try {
     const unauth = await reqJson(bridge.endpoint.url, null, 'GET', '/health');
     assert.equal(unauth.status, 401);
+
+    const catalogRes = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'GET', '/catalog');
+    assert.equal(catalogRes.status, 200);
+    assert.equal(catalogRes.json.ok, true);
+    assert.equal(catalogRes.json.defaultPreset, 'deep-ptc');
+    assert.equal(catalogRes.json.presets.length, 2);
+    assert.equal(catalogRes.json.models.groups[0].models[0].reasoning.efforts.length, 2);
+    assert.equal(catalogRes.json.permissionPresets.length, 3);
 
     // Default start uses DSH active preset & default model when omitted
     const startDefault = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {

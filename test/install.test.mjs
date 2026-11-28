@@ -55,6 +55,7 @@ test('installer sets up both DSH and Antigravity sides idempotently and uninstal
 
     const agyDir = join(agyPluginsDir, 'dsh-code-review');
     assert.equal(existsSync(join(agyDir, 'plugin.json')), true);
+    assert.equal(existsSync(join(agyDir, 'ui', 'settings-app.html')), true);
     assert.equal(existsSync(join(agyDir, 'rules', 'AGENTS.md')), true);
     assert.equal(existsSync(join(agyDir, 'skills', 'dsh-review', 'SKILL.md')), true);
 

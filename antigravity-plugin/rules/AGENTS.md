@@ -7,14 +7,20 @@
 - **必须触发**：当且仅当用户下达了**涉及代码开发需求的任务**（在 Git 仓库中完成功能开发、Bug 修复、代码重构、脚本/插件/配置代码实现并准备交付）且本轮开发工作已实施完毕时，在结束回复前必须调用 `dsh_review_start` + `dsh_review_wait` 完成 DSH Code Review。
 - **不要触发**：纯技术问答、方案讨论、调研搜索、只读代码分析、文档/计划探讨、或者开发尚未完成的中间回复轮次，**不要调用** `dsh-code-review` 工具。
 
-## 2. 执行与会话复用规范
+## 2. 会话隔离与复用规范（非常重要）
+
+1. **务必传入当前 `conversationId`**：调用 `dsh_review_start` 时尽量传入当前对话的 `conversationId`。默认策略为 `per_task`（严格匹配 `conversationId + repo + branch`），**不同任务 / 不同对话 / 不同分支会自动创建全新的独立 DSH 会话**，避免上下文无限堆积影响评审质量。
+2. **同一任务内的二次/多次复审**：同一对话同一分支中针对同一任务做二审、三审时，保持 `newSession: false`（或显式传回之前的 `sessionId`），即可在原 DSH 会话上下文中继续。
+3. **长对话里切换新任务**：如果在同一个 Antigravity 长对话中连续开启了一个全新的开发任务，调用 `dsh_review_start` 时显式传 `newSession: true` 开启新的 DSH 会话。
+
+## 3. 执行与自动配置规范
 
 1. **先提交到当前分支**：调用 `dsh_review_start` 前，先确保本次开发改动已提交到当前工作分支（工作树干净）。
-2. **自动发现并拉起 DSH**：`dsh_review_start` 默认 `autoLaunch: true`。若 DSH Desktop 未运行，MCP 会自动检索本机安装路径并后台拉起 DSH Desktop；若因系统管理员权限配置触发 UAC 弹窗或被用户取消，应如实向用户说明阻塞原因，不要绕过或伪造评审。
-3. **等待完整结束**：调用 `dsh_review_wait`；若返回 `status: "running"`，说明 DSH 或其子代理/后台测试任务仍在执行，需继续传入同一 `sessionId` 和 `afterSeq` 调用 `dsh_review_wait` 直到完成或返回 `input_required`。
-4. **同一上下文连续 Review**：同一任务需要二次/多次复审时，不要传 `newSession: true`，让 `dsh_review_start` 自动复用（或显式传入）同一个 `sessionId`，在原 DSH 会话上下文中继续。
+2. **使用用户面板配置**：用户可通过 Antigravity 侧边栏 / 辅助窗格中的 **DSH Review Settings**（或调用 `dsh_settings_ui`）设置默认预设、模型、思考强度、是否自动合并推送与会话策略；除非用户在本轮临时要求切换，否则不要用硬编码参数覆盖用户已保存的设置。
+3. **自动发现并拉起 DSH**：若 DSH Desktop 未运行，`dsh_review_start` 会按设置自动检索安装路径并拉起 DSH Desktop；若因系统管理员权限触发 UAC 弹窗被取消，应如实说明阻塞原因，不要绕过或伪造评审。
+4. **等待完整结束**：调用 `dsh_review_wait`；若返回 `status: "running"`，继续传入同一 `sessionId` 和 `afterSeq` 调用 `dsh_review_wait` 直到完成或返回 `input_required`。
 
-## 3. 例外处理与最终汇报
+## 4. 例外处理与最终汇报
 
 - **用户明确要求跳过**：若用户明确提出“本次跳过 DSH review”或“先不 review”，直接跳过并说明。
 - **用户要求暂不推送远端**：若用户明确要求“先不推 GitHub / 暂不推送远程仓库”，调用 `dsh_review_start` 时传 `autoMergePush: false`。

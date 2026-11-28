@@ -1,22 +1,34 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { discoverDshExecutable, ensureBridgeOnline, probeBridgeHealth, readEndpointFile } from './dsh-launcher.mjs';
 import {
+  clearSessionMappings,
   getDataDir,
   getEndpointPath,
   inspectGitRepo,
+  listSessionMappings,
+  loadSettings,
   lookupSessionMeta,
   normalizePathKey,
   recordSessionMapping,
   resolveStoredSessionId,
+  saveSettings,
 } from './state-store.mjs';
 
 const SERVER_INFO = {
   name: 'dsh-code-review',
-  version: '0.2.0',
+  version: '0.3.0',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
+const SETTINGS_UI_URI = 'ui://dsh-code-review/settings.html';
+
+function resolveSettingsHtmlPath() {
+  if (process.env.DSH_SETTINGS_APP_HTML) return process.env.DSH_SETTINGS_APP_HTML;
+  return join(dirname(fileURLToPath(import.meta.url)), '..', 'ui', 'settings-app.html');
+}
 
 async function callBridge(path, { method = 'GET', body, timeoutMs = 30000, endpoint } = {}) {
   const activeEndpoint = endpoint || readEndpointFile(getEndpointPath());
@@ -68,6 +80,51 @@ async function callBridge(path, { method = 'GET', body, timeoutMs = 30000, endpo
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function collectUiState({ autoLaunch = false } = {}) {
+  const dataDir = getDataDir();
+  const settings = loadSettings(dataDir);
+  const discoveredExe = discoverDshExecutable();
+  const sessions = listSessionMappings(dataDir);
+
+  let health = { ok: false, reason: 'endpoint_missing', endpointPath: getEndpointPath() };
+  let catalog = null;
+  let endpoint = null;
+
+  if (autoLaunch) {
+    const online = await ensureBridgeOnline({ autoLaunch: true });
+    endpoint = online.endpoint;
+    health = online.health;
+  } else {
+    const ep = readEndpointFile(getEndpointPath());
+    if (ep) {
+      const probe = await probeBridgeHealth(ep);
+      if (probe.ok) {
+        endpoint = ep;
+        health = probe.health;
+      } else {
+        health = { ok: false, reason: probe.error, endpointUrl: ep.url };
+      }
+    }
+  }
+
+  if (endpoint && health?.ok) {
+    try {
+      catalog = await callBridge('/catalog', { method: 'GET', timeoutMs: 8000, endpoint });
+    } catch {
+      // Older bridge instance without /catalog keeps catalog as null so UI warns cleanly
+      catalog = null;
+    }
+  }
+
+  return {
+    settings,
+    health,
+    discoveredExe,
+    catalog,
+    sessions,
+  };
 }
 
 export function buildReviewPrompt({
@@ -123,7 +180,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'dsh_health',
     description:
-      'Check DeepSeek Harness Desktop bridge health and auto-discovered executable path. Set autoLaunch: true to automatically start DSH Desktop if offline.',
+      'Check DeepSeek Harness Desktop bridge health, auto-discovered executable path, and current review settings. Set autoLaunch: true to start DSH Desktop if offline.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -139,7 +196,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'dsh_review_start',
     description:
-      'Start or continue a DeepSeek Harness Desktop code review session. Automatically discovers and launches DSH Desktop if offline (autoLaunch defaults to true).',
+      'Start or continue a DeepSeek Harness Desktop code review session. Uses strict per-task session isolation (conversationId + repo + branch) by default; always pass conversationId for repeat reviews within the same task, or newSession: true for a brand-new task.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -150,16 +207,19 @@ const TOOL_DEFINITIONS = [
         sessionId: {
           type: 'string',
           description:
-            'Explicit DSH session ID to reuse. If omitted and newSession is false, automatically reuses the last DSH session for this conversation/repo.',
+            'Explicit DSH session ID to reuse. If omitted and newSession is false, reuses according to sessionReusePolicy (default: per_task = only matching conversationId + repo + branch).',
         },
-        conversationId: { type: 'string', description: 'Optional Antigravity conversation ID for session mapping.' },
+        conversationId: {
+          type: 'string',
+          description: 'Current Antigravity conversation ID so different tasks get isolated DSH sessions.',
+        },
         newSession: {
           type: 'boolean',
-          description: 'Force starting a brand-new DSH session instead of reusing the existing one (default: false).',
+          description: 'Force starting a brand-new DSH session instead of reusing an existing one (default: false).',
         },
         autoMergePush: {
           type: 'boolean',
-          description: 'Have DSH merge to main branch and push to origin after review/fixes (default: true).',
+          description: 'Have DSH merge to main branch and push to origin after review/fixes (defaults to saved setting, normally true).',
         },
         allowDirty: {
           type: 'boolean',
@@ -167,10 +227,10 @@ const TOOL_DEFINITIONS = [
         },
         autoLaunch: {
           type: 'boolean',
-          description: 'Automatically discover and start DeepSeek Harness Desktop if not running (default: true).',
+          description: 'Automatically discover and start DeepSeek Harness Desktop if not running (defaults to saved setting, normally true).',
         },
         extraInstructions: { type: 'string', description: 'Additional review instructions or test commands to pass to DSH.' },
-        preset: { type: 'string', description: 'Optional DSH agent preset override (e.g. "deep-ptc"). Defaults to DSH active preset.' },
+        preset: { type: 'string', description: 'Optional DSH agent preset override (defaults to saved UI setting / DSH active preset).' },
         provider: { type: 'string', description: 'Optional DSH model provider override.' },
         model: { type: 'string', description: 'Optional DSH model ID override.' },
         reasoningEffort: { type: 'string', description: 'Optional reasoning effort override (e.g. "xhigh").' },
@@ -221,17 +281,88 @@ const TOOL_DEFINITIONS = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'dsh_settings_ui',
+    description:
+      'Open the interactive DSH Review Settings UI to inspect DSH Desktop status and configure the review preset, model, reasoning effort, permissions, auto-merge-push, auto-launch, and session reuse policy.',
+    inputSchema: {
+      type: 'object',
+      properties: {},
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: SETTINGS_UI_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'DSH Review Settings' },
+          { type: 'global', title: 'DSH Review Settings' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'dsh_app_get_state',
+    description: 'Internal MCP App tool: fetch live DSH bridge health, catalog, saved settings, and session bindings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        autoLaunch: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  {
+    name: 'dsh_app_save_settings',
+    description: 'Internal MCP App tool: persist DSH review settings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        preset: { type: 'string' },
+        provider: { type: 'string' },
+        model: { type: 'string' },
+        reasoningEffort: { type: 'string' },
+        permissionPreset: { type: 'string' },
+        autoMergePush: { type: 'boolean' },
+        autoLaunch: { type: 'boolean' },
+        sessionReusePolicy: { type: 'string', enum: ['per_task', 'per_branch', 'always_new'] },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  {
+    name: 'dsh_app_clear_sessions',
+    description: 'Internal MCP App tool: clear one or all stored DSH review session mappings.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string' },
+        all: { type: 'boolean' },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
 ];
 
-function toolResult(payload, isError = false) {
+function toolResult(payload, isError = false, structuredContent) {
   return {
     content: [{ type: 'text', text: typeof payload === 'string' ? payload : JSON.stringify(payload, null, 2) }],
+    ...(structuredContent !== undefined ? { structuredContent } : {}),
     ...(isError ? { isError: true } : {}),
   };
 }
 
-function optionalOpt(argVal, envKey) {
+function resolveOpt(argVal, savedVal, envKey) {
   if (typeof argVal === 'string' && argVal.trim()) return argVal.trim();
+  if (typeof savedVal === 'string' && savedVal.trim()) return savedVal.trim();
   const envVal = process.env[envKey];
   if (typeof envVal === 'string' && envVal.trim()) return envVal.trim();
   return undefined;
@@ -240,8 +371,35 @@ function optionalOpt(argVal, envKey) {
 async function handleToolCall(name, args = {}) {
   const dataDir = getDataDir();
 
+  if (name === 'dsh_settings_ui') {
+    const state = await collectUiState({ autoLaunch: false });
+    const summary = {
+      health: state.health,
+      settings: state.settings,
+      sessionCount: state.sessions.length,
+      catalogAvailable: Boolean(state.catalog),
+    };
+    return toolResult(summary, false, state);
+  }
+
+  if (name === 'dsh_app_get_state') {
+    const state = await collectUiState({ autoLaunch: args.autoLaunch === true });
+    return toolResult({ ok: true }, false, state);
+  }
+
+  if (name === 'dsh_app_save_settings') {
+    const saved = saveSettings(args, dataDir);
+    return toolResult({ ok: true, settings: saved }, false, { ok: true, settings: saved });
+  }
+
+  if (name === 'dsh_app_clear_sessions') {
+    const sessions = clearSessionMappings({ sessionId: args.sessionId, all: args.all === true }, dataDir);
+    return toolResult({ ok: true, sessions }, false, { ok: true, sessions });
+  }
+
   if (name === 'dsh_health') {
     const discoveredExe = discoverDshExecutable();
+    const settings = loadSettings(dataDir);
     if (args.autoLaunch === true) {
       const online = await ensureBridgeOnline({ autoLaunch: true });
       let sessions = null;
@@ -257,6 +415,7 @@ async function handleToolCall(name, args = {}) {
         launched: online.launched,
         ...(online.launchMethod ? { launchMethod: online.launchMethod } : {}),
         discoveredExe,
+        settings,
         ...(sessions ? { sessions: sessions.items } : {}),
       });
     }
@@ -266,6 +425,7 @@ async function handleToolCall(name, args = {}) {
       return toolResult({
         health: { ok: false, reason: 'endpoint_missing', endpointPath: getEndpointPath() },
         discoveredExe,
+        settings,
       });
     }
     const probe = await probeBridgeHealth(endpoint);
@@ -273,6 +433,7 @@ async function handleToolCall(name, args = {}) {
       return toolResult({
         health: { ok: false, reason: probe.error, endpointUrl: endpoint.url },
         discoveredExe,
+        settings,
       });
     }
     let sessions = null;
@@ -286,6 +447,7 @@ async function handleToolCall(name, args = {}) {
     return toolResult({
       health: probe.health,
       discoveredExe,
+      settings,
       ...(sessions ? { sessions: sessions.items } : {}),
     });
   }
@@ -312,19 +474,27 @@ async function handleToolCall(name, args = {}) {
       );
     }
 
-    const online = await ensureBridgeOnline({ autoLaunch: args.autoLaunch !== false });
+    const settings = loadSettings(dataDir);
+    const shouldAutoLaunch = typeof args.autoLaunch === 'boolean' ? args.autoLaunch : settings.autoLaunch;
+    const online = await ensureBridgeOnline({ autoLaunch: shouldAutoLaunch });
 
     const featureBranch = (typeof args.featureBranch === 'string' && args.featureBranch.trim()) || git.branch;
     const baseBranch = (typeof args.baseBranch === 'string' && args.baseBranch.trim()) || git.baseBranch;
-    const autoMergePush = args.autoMergePush !== false;
+    const autoMergePush = typeof args.autoMergePush === 'boolean' ? args.autoMergePush : settings.autoMergePush;
     const newSession = args.newSession === true;
     const explicitSessionId =
       typeof args.sessionId === 'string' && args.sessionId.trim() ? args.sessionId.trim() : null;
     const conversationId =
       typeof args.conversationId === 'string' && args.conversationId.trim() ? args.conversationId.trim() : null;
 
+    const reusePolicy = settings.sessionReusePolicy || 'per_task';
     const autoLookupSessionId =
-      !newSession && !explicitSessionId ? resolveStoredSessionId({ conversationId, repoKey: git.repoKey }, dataDir) : null;
+      !newSession && !explicitSessionId
+        ? resolveStoredSessionId(
+            { conversationId, repoKey: git.repoKey, branch: featureBranch, policy: reusePolicy },
+            dataDir,
+          )
+        : null;
     const targetSessionId = explicitSessionId || autoLookupSessionId;
 
     const prompt = buildReviewPrompt({
@@ -336,18 +506,24 @@ async function handleToolCall(name, args = {}) {
       extraInstructions: args.extraInstructions,
     });
 
-    const preset = optionalOpt(args.preset, 'DSH_REVIEW_PRESET');
-    const provider = optionalOpt(args.provider, 'DSH_REVIEW_PROVIDER');
-    const model = optionalOpt(args.model, 'DSH_REVIEW_MODEL');
-    const reasoningEffort = optionalOpt(args.reasoningEffort, 'DSH_REVIEW_REASONING');
-    const permissionPreset = optionalOpt(undefined, 'DSH_REVIEW_PERMISSION_PRESET') || 'danger-full-access';
+    const preset = resolveOpt(args.preset, settings.preset, 'DSH_REVIEW_PRESET');
+    const explicitArgModelPair =
+      typeof args.provider === 'string' && args.provider.trim() && typeof args.model === 'string' && args.model.trim();
+    const provider = explicitArgModelPair
+      ? args.provider.trim()
+      : resolveOpt(args.provider, settings.provider, 'DSH_REVIEW_PROVIDER');
+    const model = explicitArgModelPair
+      ? args.model.trim()
+      : resolveOpt(args.model, settings.model, 'DSH_REVIEW_MODEL');
+    const reasoningEffort = resolveOpt(args.reasoningEffort, settings.reasoningEffort, 'DSH_REVIEW_REASONING');
+    const permissionPreset =
+      resolveOpt(undefined, settings.permissionPreset, 'DSH_REVIEW_PERMISSION_PRESET') || 'danger-full-access';
 
     const basePayload = {
       cwd: git.repoRoot,
       prompt,
       ...(preset ? { preset } : {}),
-      ...(provider ? { provider } : {}),
-      ...(model ? { model } : {}),
+      ...(provider && model ? { provider, model } : {}),
       ...(reasoningEffort ? { reasoningEffort } : {}),
       permissionPreset,
       title: `Code Review: ${featureBranch}`,
@@ -389,6 +565,7 @@ async function handleToolCall(name, args = {}) {
         repoRoot: git.repoRoot,
         branch: featureBranch,
         sessionId: response.sessionId,
+        taskSummary,
       },
       dataDir,
     );
@@ -399,6 +576,7 @@ async function handleToolCall(name, args = {}) {
       featureBranch,
       baseBranch,
       autoMergePush,
+      sessionReusePolicy: reusePolicy,
       ...(online.launched
         ? {
             autoLaunched: {
@@ -509,6 +687,7 @@ export async function handleJsonRpcMessage(msg) {
         protocolVersion,
         capabilities: {
           tools: { listChanged: false },
+          resources: { listChanged: false },
         },
         serverInfo: SERVER_INFO,
       },
@@ -517,6 +696,58 @@ export async function handleJsonRpcMessage(msg) {
 
   if (method === 'ping') {
     return { jsonrpc: '2.0', id, result: {} };
+  }
+
+  if (method === 'resources/list') {
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        resources: [
+          {
+            uri: SETTINGS_UI_URI,
+            name: 'DSH Review Settings',
+            description: 'Configure DeepSeek Harness Desktop model, reasoning effort, preset, and session isolation.',
+            mimeType: 'text/html;profile=mcp-app',
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      },
+    };
+  }
+
+  if (method === 'resources/read') {
+    const uri = params?.uri;
+    if (uri !== SETTINGS_UI_URI) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Unknown resource URI: ${uri}` },
+      };
+    }
+    const htmlPath = resolveSettingsHtmlPath();
+    if (!existsSync(htmlPath)) {
+      return {
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32603, message: `Settings UI HTML not found: ${htmlPath}` },
+      };
+    }
+    const htmlText = readFileSync(htmlPath, 'utf8');
+    return {
+      jsonrpc: '2.0',
+      id,
+      result: {
+        contents: [
+          {
+            uri: SETTINGS_UI_URI,
+            mimeType: 'text/html;profile=mcp-app',
+            text: htmlText,
+            _meta: { ui: { prefersBorder: false } },
+          },
+        ],
+      },
+    };
   }
 
   if (method === 'tools/list') {
