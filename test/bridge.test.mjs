@@ -58,8 +58,31 @@ function createMockHarness() {
 
   let customWaitHandler = null;
   let customSubagentHandler = null;
+  const listeners = new Map();
 
   return {
+    on(event, fn) {
+      const list = listeners.get(event) || [];
+      list.push(fn);
+      listeners.set(event, list);
+      return () => {
+        const cur = listeners.get(event) || [];
+        listeners.set(
+          event,
+          cur.filter((item) => item !== fn),
+        );
+      };
+    },
+    async waterfall(event, req, fallback) {
+      const list = [...(listeners.get(event) || [])];
+      let idx = 0;
+      const next = async () => {
+        if (idx >= list.length) return await fallback();
+        const fn = list[idx++];
+        return await fn(req, next);
+      };
+      return await next();
+    },
     workspaceRegistry: {
       archivedSessionIds: [],
       async create(dirPath) {
@@ -357,6 +380,156 @@ test('bridge wait waits through subagents and background jobs and supports input
       timeoutMs: 5000,
     });
     assert.equal(waitInput.json.status, 'input_required');
+  } finally {
+    await bridge.close();
+  }
+
+  rmSync(tempRoot, { recursive: true, force: true });
+});
+
+test('bridge intercepts managed session questions/approvals & deep-ptc question cards via /review/respond', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'antigravity-dsh-respond-'));
+  const repo = join(tempRoot, 'repo');
+  const endpointPath = join(tempRoot, 'endpoint.json');
+  mkdirSync(repo, { recursive: true });
+
+  const ctx = createMockHarness();
+  const bridge = await createBridgeServer(ctx, { endpointPath, settleMs: 20, pollSliceMs: 25 });
+
+  try {
+    const start = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Review with decisions',
+    });
+    const sid = start.json.sessionId;
+    const afterSeq = start.json.afterSeq;
+    const agent = ctx.agents.get(sid);
+
+    // 1. Unmanaged human session's question passes straight through to fallback
+    let fallbackCalled = false;
+    const humanRes = await ctx.waterfall(
+      'user-questions/request',
+      { agent: { id: 'human-session-999' }, questions: [{ id: 'q1', question: 'Human?' }] },
+      async () => {
+        fallbackCalled = true;
+        return { answers: [{ id: 'q1', selected: ['HumanUI'] }] };
+      },
+    );
+    assert.equal(fallbackCalled, true);
+    assert.deepEqual(humanRes.answers, [{ id: 'q1', selected: ['HumanUI'] }]);
+
+    // 2. Managed session user-questions/request wakes /review/wait & resolves via /review/respond
+    ctx.setWaitHandler(async (_req, signal) => {
+      await new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason || new Error('aborted')), { once: true });
+      });
+    });
+
+    const questionPromise = ctx.waterfall(
+      'user-questions/request',
+      {
+        agent,
+        questions: [
+          {
+            id: 'merge_strategy',
+            question: 'Which merge strategy?',
+            options: [{ label: 'Merge commit (Recommended)' }, { label: 'Squash' }],
+          },
+        ],
+      },
+      async () => {
+        throw new Error('Should not reach fallback for managed session');
+      },
+    );
+
+    const waitQ = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: sid,
+      afterSeq,
+      timeoutMs: 3000,
+    });
+    assert.equal(waitQ.status, 200);
+    assert.equal(waitQ.json.status, 'input_required');
+    assert.equal(waitQ.json.interaction.kind, 'question');
+    assert.equal(waitQ.json.interaction.questions[0].id, 'merge_strategy');
+
+    const respondQ = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/respond', {
+      sessionId: sid,
+      interactionId: waitQ.json.interaction.interactionId,
+      answers: [{ id: 'merge_strategy', selected: ['Merge commit (Recommended)'] }],
+    });
+    assert.equal(respondQ.status, 200);
+    assert.equal(respondQ.json.resolved, 'question');
+    assert.deepEqual(await questionPromise, {
+      answers: [{ id: 'merge_strategy', selected: ['Merge commit (Recommended)'] }],
+    });
+
+    // 3. Managed session approval/request resolves with allowed-once
+    const approvalPromise = ctx.waterfall(
+      'approval/request',
+      { agent, toolName: 'run_command', callId: 'call-1', reason: 'git push origin main' },
+      async () => 'unavailable',
+    );
+    const waitA = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: sid,
+      afterSeq,
+      timeoutMs: 3000,
+    });
+    assert.equal(waitA.json.status, 'input_required');
+    assert.equal(waitA.json.interaction.kind, 'approval');
+    assert.equal(waitA.json.interaction.toolName, 'run_command');
+
+    const respondA = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/respond', {
+      sessionId: sid,
+      interactionId: waitA.json.interaction.interactionId,
+      decision: 'allow',
+    });
+    assert.equal(respondA.status, 200);
+    assert.equal(respondA.json.outcome, 'allowed-once');
+    assert.equal(await approvalPromise, 'allowed-once');
+
+    // 4. Non-blocking deep-ptc ask_user question card detected on idle & answered via followup
+    ctx.setWaitHandler(null);
+    agent.session.pushEvent({
+      type: 'tool/call',
+      data: {
+        id: 'tc-card-1',
+        name: 'ask_user',
+        arguments: JSON.stringify({
+          title: '确认修复方案',
+          questions: [{ id: 'fix_opt', prompt: '是否顺带修复边界空值检查？', options: [{ label: '是', value: 'yes' }] }],
+        }),
+      },
+    });
+    const waitCard = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: sid,
+      afterSeq,
+      timeoutMs: 3000,
+    });
+    assert.equal(waitCard.json.status, 'input_required');
+    assert.equal(waitCard.json.interaction.kind, 'question_card');
+    assert.equal(waitCard.json.interaction.questions[0].id, 'fix_opt');
+
+    const respondCard = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/respond', {
+      sessionId: sid,
+      interactionId: waitCard.json.interaction.interactionId,
+      answers: [{ id: 'fix_opt', selected: ['yes'] }],
+      replyText: '直接修复边界空值检查并补单测。',
+    });
+    assert.equal(respondCard.status, 200);
+    assert.equal(respondCard.json.resolved, 'followup');
+
+    // After followup user/message, wait returns completed cleanly
+    agent.session.pushEvent({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: '已按决策修复并推送。' }] } },
+    });
+    const waitFinal = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/wait', {
+      sessionId: sid,
+      afterSeq: respondCard.json.afterSeq,
+      timeoutMs: 3000,
+    });
+    assert.equal(waitFinal.json.status, 'completed');
+    assert.equal(waitFinal.json.finalText, '已按决策修复并推送。');
   } finally {
     await bridge.close();
   }

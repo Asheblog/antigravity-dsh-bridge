@@ -7,8 +7,9 @@ import { dirname, join, resolve } from 'node:path';
 export const name = 'antigravity-dsh-bridge';
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'sessions', 'llm'];
 
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const QUESTION_CARD_TOOLS = new Set(['ask_user', 'ask_user_question', 'question']);
 
 function dshHome() {
   return process.env.DSH_HOME || join(homedir(), '.dsh');
@@ -87,16 +88,27 @@ function extractBlocksText(content) {
     .join('');
 }
 
+function parseJsonSafe(raw) {
+  if (raw && typeof raw === 'object') return raw;
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+
 function extractMessagesFromSession(agent, afterSeq = -1, maxMessages = 50) {
   const session = agent?.session;
   if (!session || typeof session.eventAt !== 'function') {
-    return { messages: [], finalText: '', turnEndReason: null };
+    return { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
   }
   const startSeq = Math.max(0, Number.isSafeInteger(afterSeq) ? afterSeq + 1 : 0);
   const totalSeq = Number(session.seq ?? 0);
   const collected = [];
   let finalText = '';
   let turnEndReason = null;
+  let unansweredQuestionCards = [];
 
   for (let seq = startSeq; seq < totalSeq; seq += 1) {
     const event = session.eventAt(seq);
@@ -108,9 +120,29 @@ function extractMessagesFromSession(agent, afterSeq = -1, maxMessages = 50) {
         collected.push({ seq, role: 'assistant', text, time: event.time ?? null });
       }
     } else if (event.type === 'user/message') {
+      unansweredQuestionCards = [];
       const text = extractBlocksText(event.data?.message?.content);
       if (text) {
         collected.push({ seq, role: 'user', text, time: event.time ?? null });
+      }
+    } else if (event.type === 'tool/call') {
+      const toolName = event.data?.name || event.data?.toolName || event.data?.call?.name;
+      if (QUESTION_CARD_TOOLS.has(toolName)) {
+        const parsed = parseJsonSafe(event.data?.arguments ?? event.data?.args ?? event.data?.call?.arguments);
+        if (parsed && (Array.isArray(parsed.questions) || typeof parsed.question === 'string' || typeof parsed.prompt === 'string')) {
+          const callId = String(event.data?.callId || event.data?.id || seq);
+          const questions = Array.isArray(parsed.questions)
+            ? parsed.questions
+            : [{ id: 'q1', prompt: parsed.question || parsed.prompt }];
+          unansweredQuestionCards.push({
+            callId,
+            toolName,
+            seq,
+            title: parsed.title ?? null,
+            subtitle: parsed.subtitle ?? null,
+            questions,
+          });
+        }
       }
     } else if (event.type === 'turn/end') {
       turnEndReason = event.data?.reason ?? null;
@@ -118,7 +150,7 @@ function extractMessagesFromSession(agent, afterSeq = -1, maxMessages = 50) {
   }
 
   const bounded = maxMessages > 0 && collected.length > maxMessages ? collected.slice(-maxMessages) : collected;
-  return { messages: bounded, finalText, turnEndReason };
+  return { messages: bounded, finalText, turnEndReason, unansweredQuestionCards };
 }
 
 function extractMessagesFromWaitOutput(output, maxMessages = 50) {
@@ -204,7 +236,158 @@ export async function createBridgeServer(ctx, options = {}) {
   const settleMs = options.settleMs ?? 300;
   const pollSliceMs = options.pollSliceMs ?? 1000;
   const activeWaits = new Set();
+  const managedSessions = new Set();
+  const pendingInteractions = new Map();
+  const interactionWaiters = new Map();
+  const waterfallDisposers = [];
   let disposed = false;
+
+  function notifyInteractionWaiters(sessionId) {
+    const set = interactionWaiters.get(sessionId);
+    if (!set) return;
+    for (const wake of [...set]) {
+      try {
+        wake();
+      } catch {
+        /* ignore waiter callback errors */
+      }
+    }
+  }
+
+  function addInteractionWaiter(sessionId, wake) {
+    let set = interactionWaiters.get(sessionId);
+    if (!set) {
+      set = new Set();
+      interactionWaiters.set(sessionId, set);
+    }
+    set.add(wake);
+    return () => {
+      set.delete(wake);
+      if (set.size === 0) interactionWaiters.delete(sessionId);
+    };
+  }
+
+  function serializeQuestionPayload(request) {
+    const questions = Array.isArray(request?.questions)
+      ? request.questions.map((q) => ({
+          id: q.id,
+          ...(q.header !== undefined ? { header: q.header } : {}),
+          question: q.question ?? q.prompt ?? '',
+          ...(q.detail !== undefined ? { detail: q.detail } : {}),
+          ...(Array.isArray(q.options) ? { options: q.options } : {}),
+          ...(q.multiSelect !== undefined ? { multiSelect: q.multiSelect } : {}),
+        }))
+      : [];
+    return { questions };
+  }
+
+  function getPendingInteractionForSession(sessionId) {
+    for (const entry of pendingInteractions.values()) {
+      if (entry.sessionId === sessionId) {
+        return {
+          interactionId: entry.interactionId,
+          kind: entry.kind,
+          createdAt: entry.createdAt,
+          ...entry.payload,
+        };
+      }
+    }
+    const gw = ctx.get?.('typertGateway');
+    if (gw?.pendingRemoteEvents && typeof gw.pendingRemoteEvents.values === 'function') {
+      for (const pending of gw.pendingRemoteEvents.values()) {
+        if (String(pending?.frame?.agentId) === sessionId) {
+          const ev = pending.frame.event;
+          return {
+            interactionId: pending.id,
+            kind: ev === 'approval/request' ? 'approval' : 'question',
+            via: 'typertGateway',
+            ...(pending.frame.request && typeof pending.frame.request === 'object' ? pending.frame.request : {}),
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  if (typeof ctx.on === 'function') {
+    waterfallDisposers.push(
+      ctx.on('user-questions/request', (request, next) => {
+        const sessionId = request?.agent?.id;
+        if (!sessionId || !managedSessions.has(sessionId)) return next();
+
+        const interactionId = `q-${randomUUID()}`;
+        const payload = serializeQuestionPayload(request);
+        return new Promise((resolvePrompt, rejectPrompt) => {
+          const onAbort = () => {
+            if (!pendingInteractions.has(interactionId)) return;
+            pendingInteractions.delete(interactionId);
+            rejectPrompt(request.signal?.reason || new Error('Question aborted'));
+          };
+          const cleanup = () => {
+            request.signal?.removeEventListener?.('abort', onAbort);
+          };
+          if (request.signal?.aborted) {
+            rejectPrompt(request.signal.reason || new Error('Question aborted'));
+            return;
+          }
+          request.signal?.addEventListener?.('abort', onAbort, { once: true });
+
+          pendingInteractions.set(interactionId, {
+            interactionId,
+            kind: 'question',
+            sessionId,
+            createdAt: new Date().toISOString(),
+            payload,
+            resolve: resolvePrompt,
+            reject: rejectPrompt,
+            cleanup,
+          });
+          notifyInteractionWaiters(sessionId);
+        });
+      }),
+    );
+
+    waterfallDisposers.push(
+      ctx.on('approval/request', (request, next) => {
+        const sessionId = request?.agent?.id;
+        if (!sessionId || !managedSessions.has(sessionId)) return next();
+
+        const interactionId = `a-${randomUUID()}`;
+        const payload = {
+          toolName: request.toolName ?? null,
+          callId: request.callId ?? null,
+          reason: request.reason ?? null,
+        };
+        return new Promise((resolveApproval) => {
+          const onAbort = () => {
+            if (!pendingInteractions.has(interactionId)) return;
+            pendingInteractions.delete(interactionId);
+            resolveApproval('cancelled');
+          };
+          const cleanup = () => {
+            request.signal?.removeEventListener?.('abort', onAbort);
+          };
+          if (request.signal?.aborted) {
+            resolveApproval('cancelled');
+            return;
+          }
+          request.signal?.addEventListener?.('abort', onAbort, { once: true });
+
+          pendingInteractions.set(interactionId, {
+            interactionId,
+            kind: 'approval',
+            sessionId,
+            createdAt: new Date().toISOString(),
+            payload,
+            resolve: resolveApproval,
+            reject: () => resolveApproval('cancelled'),
+            cleanup,
+          });
+          notifyInteractionWaiters(sessionId);
+        });
+      }),
+    );
+  }
 
   async function handleHealth(_req, res) {
     return sendJson(res, 200, {
@@ -460,6 +643,7 @@ export async function createBridgeServer(ctx, options = {}) {
     }
 
     const afterSeq = Number(agent.session?.seq ?? 0) - 1;
+    managedSessions.add(agent.id);
     const message = Object.freeze({
       id: randomUUID(),
       role: 'user',
@@ -512,10 +696,30 @@ export async function createBridgeServer(ctx, options = {}) {
 
     try {
       while (!disposed && !ac.signal.aborted) {
+        const earlyInteraction = getPendingInteractionForSession(sessionId);
+        if (earlyInteraction) {
+          const live = ctx.agents.get(sessionId);
+          const extracted = live
+            ? extractMessagesFromSession(live, afterSeq, maxMessages)
+            : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
+          return sendJson(res, 200, {
+            ok: true,
+            status: 'input_required',
+            sessionId,
+            cursor: live ? Number(live.session?.seq ?? 0) - 1 : afterSeq,
+            pendingInput: [earlyInteraction.kind],
+            interaction: earlyInteraction,
+            activeJobs: listActiveJobs(ctx, sessionId),
+            ...extracted,
+          });
+        }
+
         const remaining = deadlineMs - Date.now();
         if (remaining <= 0) {
           const live = ctx.agents.get(sessionId);
-          const extracted = live ? extractMessagesFromSession(live, afterSeq, maxMessages) : { messages: [], finalText: '', turnEndReason: null };
+          const extracted = live
+            ? extractMessagesFromSession(live, afterSeq, maxMessages)
+            : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
           return sendJson(res, 200, {
             ok: true,
             status: 'running',
@@ -526,22 +730,51 @@ export async function createBridgeServer(ctx, options = {}) {
           });
         }
 
-        const waitRes = await ctx.sessionController.wait(
-          { sessionId, afterSeq, timeoutMs: Math.max(1, remaining), maxMessages },
-          ac.signal,
-        );
+        const waitSliceAc = new AbortController();
+        const onParentAbort = () => waitSliceAc.abort(ac.signal.reason);
+        ac.signal.addEventListener('abort', onParentAbort, { once: true });
+
+        let wokenByInteraction = false;
+        let removeWaiter = () => {};
+        const wakePromise = new Promise((resolveWake) => {
+          removeWaiter = addInteractionWaiter(sessionId, () => {
+            wokenByInteraction = true;
+            waitSliceAc.abort(new Error('Interaction arrived'));
+            resolveWake({ reason: 'interaction-arrived' });
+          });
+        });
+
+        let waitRes;
+        try {
+          const controllerWait = ctx.sessionController
+            .wait({ sessionId, afterSeq, timeoutMs: Math.max(1, remaining), maxMessages }, waitSliceAc.signal)
+            .catch((err) => {
+              if (wokenByInteraction) return { reason: 'interaction-arrived' };
+              throw err;
+            });
+          waitRes = await Promise.race([controllerWait, wakePromise]);
+        } finally {
+          removeWaiter();
+          ac.signal.removeEventListener('abort', onParentAbort);
+        }
+
+        if (wokenByInteraction || waitRes.reason === 'interaction-arrived') {
+          continue;
+        }
 
         if (waitRes.reason === 'input-required') {
           const live = ctx.agents.get(sessionId);
           const extracted = live
             ? extractMessagesFromSession(live, afterSeq, maxMessages)
             : extractMessagesFromWaitOutput(waitRes.output, maxMessages);
+          const interaction = getPendingInteractionForSession(sessionId);
           return sendJson(res, 200, {
             ok: true,
             status: 'input_required',
             sessionId,
             cursor: waitRes.state?.cursor ?? afterSeq,
-            pendingInput: waitRes.state?.pendingInput ?? [],
+            pendingInput: waitRes.state?.pendingInput ?? (interaction ? [interaction.kind] : []),
+            ...(interaction ? { interaction } : {}),
             activeJobs: listActiveJobs(ctx, sessionId),
             ...extracted,
           });
@@ -642,13 +875,34 @@ export async function createBridgeServer(ctx, options = {}) {
           continue;
         }
 
+        const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
+        if (extracted.unansweredQuestionCards && extracted.unansweredQuestionCards.length > 0) {
+          const lastCard = extracted.unansweredQuestionCards[extracted.unansweredQuestionCards.length - 1];
+          return sendJson(res, 200, {
+            ok: true,
+            status: 'input_required',
+            sessionId,
+            cursor: Number(agent.session?.seq ?? 0) - 1,
+            pendingInput: ['question_card'],
+            interaction: {
+              interactionId: `card-${lastCard.callId}`,
+              kind: 'question_card',
+              toolName: lastCard.toolName,
+              title: lastCard.title,
+              subtitle: lastCard.subtitle,
+              questions: lastCard.questions,
+            },
+            activeJobs: [],
+            ...extracted,
+          });
+        }
+
         try {
           await ctx.sessions?.flush?.(agent.session);
         } catch {
           /* flush failure should not lose already-committed messages */
         }
 
-        const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
         return sendJson(res, 200, {
           ok: true,
           status: 'completed',
@@ -698,6 +952,205 @@ export async function createBridgeServer(ctx, options = {}) {
     });
   }
 
+  async function handleReviewRespond(req, res) {
+    const body = await readJsonBody(req);
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    if (!sessionId) return sendJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'sessionId is required' });
+
+    const requestedId = typeof body.interactionId === 'string' && body.interactionId.trim() ? body.interactionId.trim() : null;
+    const replyText = typeof body.replyText === 'string' && body.replyText.trim() ? body.replyText.trim() : '';
+
+    let target = null;
+    if (requestedId && pendingInteractions.has(requestedId)) {
+      const candidate = pendingInteractions.get(requestedId);
+      if (candidate.sessionId === sessionId) target = candidate;
+    } else if (!requestedId) {
+      for (const entry of pendingInteractions.values()) {
+        if (entry.sessionId === sessionId) {
+          target = entry;
+          break;
+        }
+      }
+    }
+
+    const agent = ctx.agents.get(sessionId);
+    const afterSeq = Number(agent?.session?.seq ?? 0) - 1;
+
+    if (target) {
+      if (target.kind === 'question') {
+        let answers = [];
+        if (Array.isArray(body.answers) && body.answers.length > 0) {
+          answers = body.answers.map((a, idx) => ({
+            id: String(a?.id ?? target.payload.questions?.[idx]?.id ?? `q${idx + 1}`),
+            selected: Array.isArray(a?.selected) ? a.selected.map(String) : [],
+            ...(typeof a?.custom === 'string' && a.custom.trim() ? { custom: a.custom.trim() } : {}),
+          }));
+        } else if (replyText) {
+          const qs = Array.isArray(target.payload.questions) && target.payload.questions.length > 0
+            ? target.payload.questions
+            : [{ id: 'q1', options: [] }];
+          answers = qs.map((q) => {
+            const matchedOpt = Array.isArray(q.options) ? q.options.find((o) => o.label === replyText) : null;
+            return matchedOpt
+              ? { id: String(q.id), selected: [matchedOpt.label] }
+              : { id: String(q.id), selected: [], custom: replyText };
+          });
+        } else {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'BAD_REQUEST',
+            error: 'answers or replyText is required to answer a pending question',
+          });
+        }
+
+        pendingInteractions.delete(target.interactionId);
+        target.cleanup();
+        target.resolve({ answers });
+        return sendJson(res, 200, {
+          ok: true,
+          resolved: 'question',
+          interactionId: target.interactionId,
+          sessionId,
+          answers,
+          afterSeq,
+        });
+      }
+
+      if (target.kind === 'approval') {
+        const rawDecision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : '';
+        let outcome = null;
+        if (['allow', 'approve', 'allowed-once'].includes(rawDecision)) outcome = 'allowed-once';
+        else if (['deny', 'reject', 'rejected'].includes(rawDecision)) outcome = 'rejected';
+        else if (['cancel', 'cancelled'].includes(rawDecision)) outcome = 'cancelled';
+        else if (!rawDecision && replyText) {
+          outcome = /^(no|deny|reject|stop|拒绝|取消)/i.test(replyText) ? 'rejected' : 'allowed-once';
+        }
+        if (!outcome) {
+          return sendJson(res, 400, {
+            ok: false,
+            code: 'BAD_REQUEST',
+            error: 'decision ("allow" | "reject" | "cancel") is required to resolve an approval request',
+          });
+        }
+
+        pendingInteractions.delete(target.interactionId);
+        target.cleanup();
+        target.resolve(outcome);
+        return sendJson(res, 200, {
+          ok: true,
+          resolved: 'approval',
+          interactionId: target.interactionId,
+          sessionId,
+          outcome,
+          afterSeq,
+        });
+      }
+    }
+
+    // Fallback 1: resolve via typertGateway pendingRemoteEvents if present
+    const gw = ctx.get?.('typertGateway');
+    if (gw?.pendingRemoteEvents && typeof gw.settleRemoteEvent === 'function') {
+      for (const pending of gw.pendingRemoteEvents.values()) {
+        if (String(pending?.frame?.agentId) !== sessionId) continue;
+        if (requestedId && pending.id !== requestedId) continue;
+        const ev = pending.frame.event;
+        if (ev === 'approval/request') {
+          const rawDecision = typeof body.decision === 'string' ? body.decision.trim().toLowerCase() : 'allow';
+          const outcome = ['deny', 'reject', 'rejected'].includes(rawDecision)
+            ? 'rejected'
+            : ['cancel', 'cancelled'].includes(rawDecision)
+              ? 'cancelled'
+              : 'allowed-once';
+          gw.settleRemoteEvent(pending, { kind: 'result', value: outcome });
+          return sendJson(res, 200, {
+            ok: true,
+            resolved: 'approval',
+            via: 'typertGateway',
+            interactionId: pending.id,
+            sessionId,
+            outcome,
+            afterSeq,
+          });
+        }
+        if (ev === 'user-questions/request') {
+          const answers = Array.isArray(body.answers) ? body.answers : [{ id: 'q1', selected: [], custom: replyText }];
+          gw.settleRemoteEvent(pending, { kind: 'result', value: { answers } });
+          return sendJson(res, 200, {
+            ok: true,
+            resolved: 'question',
+            via: 'typertGateway',
+            interactionId: pending.id,
+            sessionId,
+            answers,
+            afterSeq,
+          });
+        }
+      }
+    }
+
+    // Fallback 2: deep-ptc question card or general followup decision
+    let targetAgent = agent;
+    if (!targetAgent) {
+      const found = await ctx.sessionController.resolveAgent(sessionId);
+      if ('error' in found) {
+        return sendJson(res, 404, {
+          ok: false,
+          code: found.error?.code || 'SESSION_NOT_FOUND',
+          error: found.error?.message || `Session "${sessionId}" not found`,
+        });
+      }
+      targetAgent = found.agent;
+    }
+
+    const parts = [];
+    if (Array.isArray(body.answers) && body.answers.length > 0) {
+      for (const a of body.answers) {
+        const chosen = [...(Array.isArray(a?.selected) ? a.selected : []), ...(a?.custom ? [a.custom] : [])].join(', ');
+        parts.push(`- ${a?.id || 'question'}: ${chosen || 'confirm'}`);
+      }
+    }
+    if (replyText) parts.push(replyText);
+    if (body.decision) parts.push(`审批决策: ${body.decision}`);
+    if (parts.length === 0) {
+      return sendJson(res, 400, {
+        ok: false,
+        code: 'BAD_REQUEST',
+        error: 'replyText, answers, or decision is required',
+      });
+    }
+
+    const followupText = [
+      '由调用方（Antigravity）代用户做出的决策回复：',
+      ...parts,
+      '',
+      '请按以上决策直接继续完成代码评审、修复与交付，无需再停下来询问。',
+    ].join('\n');
+
+    const msgAfterSeq = Number(targetAgent.session?.seq ?? 0) - 1;
+    const message = Object.freeze({
+      id: randomUUID(),
+      role: 'user',
+      content: Object.freeze([Object.freeze({ type: 'text', text: followupText })]),
+      source: Object.freeze({ kind: 'user' }),
+    });
+
+    if (typeof targetAgent.followup === 'function') {
+      targetAgent.followup(message);
+    } else if (typeof targetAgent.steer === 'function') {
+      targetAgent.steer(message);
+    } else {
+      return sendJson(res, 500, { ok: false, code: 'NO_DELIVERY_METHOD', error: 'Agent cannot receive followup' });
+    }
+
+    return sendJson(res, 200, {
+      ok: true,
+      resolved: 'followup',
+      interactionId: requestedId,
+      sessionId,
+      afterSeq: msgAfterSeq,
+    });
+  }
+
   async function handleReviewCancel(req, res) {
     const body = await readJsonBody(req);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
@@ -730,6 +1183,7 @@ export async function createBridgeServer(ctx, options = {}) {
       if (req.method === 'GET' && reqUrl.pathname === '/sessions') return await handleSessions(reqUrl, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/start') return await handleReviewStart(req, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/wait') return await handleReviewWait(req, res);
+      if (req.method === 'POST' && reqUrl.pathname === '/review/respond') return await handleReviewRespond(req, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/messages') return await handleReviewMessages(req, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/cancel') return await handleReviewCancel(req, res);
 
@@ -771,6 +1225,19 @@ export async function createBridgeServer(ctx, options = {}) {
   async function close() {
     if (disposed) return;
     disposed = true;
+    for (const disposeFn of waterfallDisposers) {
+      try {
+        disposeFn?.();
+      } catch {
+        /* ignore disposer errors */
+      }
+    }
+    waterfallDisposers.length = 0;
+    for (const entry of pendingInteractions.values()) {
+      entry.cleanup?.();
+      entry.reject?.(new Error('Bridge shutting down'));
+    }
+    pendingInteractions.clear();
     for (const ac of activeWaits) {
       ac.abort(new Error('Bridge shutting down'));
     }

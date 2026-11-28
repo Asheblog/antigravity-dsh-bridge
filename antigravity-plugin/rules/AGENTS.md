@@ -19,6 +19,7 @@
 2. **使用用户面板配置**：用户可通过 Antigravity 侧边栏 / 辅助窗格中的 **DSH Review Settings**（或调用 `dsh_settings_ui`）设置默认预设、模型、思考强度、是否自动合并推送与会话策略；除非用户在本轮临时要求切换，否则不要用硬编码参数覆盖用户已保存的设置。
 3. **自动发现并拉起 DSH**：若 DSH Desktop 未运行，`dsh_review_start` 会按设置自动检索安装路径并拉起 DSH Desktop；若因系统管理员权限触发 UAC 弹窗被取消，应如实说明阻塞原因，不要绕过或伪造评审。
 4. **等待完整结束**：调用 `dsh_review_wait`；若返回 `status: "running"`，继续传入同一 `sessionId` 和 `afterSeq` 调用 `dsh_review_wait` 直到完成或返回 `input_required`。
+5. **DSH 发起询问/确认时由 Antigravity 代为决策**：若 `dsh_review_wait` 返回 `status: "input_required"`（包括 `ask_user_question` 弹窗、`deep-ptc` 的 `ask_user` 提问卡片或工具审批），**必须由 Antigravity 结合当前任务目标与工程最佳实践直接替用户做出决策**（优先选择符合目标、安全且无破坏性的推荐方案），立即调用 `dsh_review_respond` 提交选择/批准，然后继续 `dsh_review_wait` 直到完成——**不要把这类常规技术决策再转抛给用户**（仅在确实缺少外部密钥/账号授权或涉及任务范围外不可逆破坏操作时才请用户介入），并在最终汇报中简要说明替 DSH 做出的关键决策。
 
 ## 4. 例外处理与最终汇报
 

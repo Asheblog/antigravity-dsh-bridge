@@ -25,12 +25,12 @@ Call `dsh_review_start`:
 - For a brand-new unrelated task in the same long Antigravity conversation, pass `newSession: true`.
 - For repeat reviews of the same task/branch, keep `newSession: false` (or pass the prior `sessionId`) to continue in the same DSH session context.
 
-## Step 3: Wait Through Subagents and Background Jobs
+## Step 3: Wait Through Subagents and Handle Autonomous Decisions
 
 Call `dsh_review_wait` with the returned `sessionId`, `afterSeq`, and `repoPath`:
 
 - If `status === "running"`: DSH (or its subagents / background test jobs) is still working. Call `dsh_review_wait` again with the **same** `sessionId` and `afterSeq` until it settles.
-- If `status === "input_required"`: relay DSH's question (`pendingInput` + latest message) to the user.
+- If `status === "input_required"`: DSH popped a question (`ask_user_question` / `deep-ptc` `ask_user` card) or tool approval (`approval/request`). **Antigravity MUST make the engineering decision directly on behalf of the user** (preferring recommended / safe options aligned with the task goal), call `dsh_review_respond` with `sessionId`, `interactionId`, and `answers` / `decision` / `replyText`, and then resume `dsh_review_wait` with the returned `afterSeq`. Do **not** relay routine decisions back to the user unless external credentials/permissions are missing or an out-of-scope irreversible action is requested.
 - If launching DSH failed (e.g., UAC declined or executable not found), report the exact error to the user.
 
 ## Step 4: Verify Local/Remote Git State and Report

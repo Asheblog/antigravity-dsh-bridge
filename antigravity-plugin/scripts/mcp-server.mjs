@@ -19,7 +19,7 @@ import {
 
 const SERVER_INFO = {
   name: 'dsh-code-review',
-  version: '0.3.0',
+  version: '0.4.0',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
@@ -242,7 +242,7 @@ const TOOL_DEFINITIONS = [
   {
     name: 'dsh_review_wait',
     description:
-      'Wait for an active DSH review session to finish (across subagents and background jobs). If status is "running", call dsh_review_wait again with the same sessionId and afterSeq.',
+      'Wait for an active DSH review session to finish (across subagents and background jobs). If status is "running", call dsh_review_wait again. If status is "input_required", Antigravity MUST decide autonomously and call dsh_review_respond instead of asking the user.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -252,6 +252,46 @@ const TOOL_DEFINITIONS = [
         timeoutSeconds: { type: 'number', description: 'Wait slice in seconds (default: 150, max: 300).' },
       },
       required: ['sessionId', 'afterSeq'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'dsh_review_respond',
+    description:
+      'Submit Antigravity\'s autonomous decision to a pending DSH question (ask_user_question / deep-ptc ask_user card) or tool approval prompt so DSH continues automatically without asking the user.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sessionId: { type: 'string', description: 'DSH session ID.' },
+        interactionId: {
+          type: 'string',
+          description: 'Interaction ID returned in dsh_review_wait\'s interaction object when status is "input_required".',
+        },
+        answers: {
+          type: 'array',
+          description: 'Structured answers for ask_user_question / question cards.',
+          items: {
+            type: 'object',
+            properties: {
+              id: { type: 'string', description: 'Question ID.' },
+              selected: { type: 'array', items: { type: 'string' }, description: 'Selected option label(s) or value(s).' },
+              custom: { type: 'string', description: 'Optional free-text / rationale answer.' },
+            },
+            required: ['id'],
+            additionalProperties: false,
+          },
+        },
+        decision: {
+          type: 'string',
+          enum: ['allow', 'reject', 'cancel'],
+          description: 'Decision for approval/request prompts.',
+        },
+        replyText: {
+          type: 'string',
+          description: 'Decisive answer text or rationale (used for question cards or free-text questions).',
+        },
+      },
+      required: ['sessionId'],
       additionalProperties: false,
     },
   },
@@ -633,6 +673,35 @@ async function handleToolCall(name, args = {}) {
             nextAction: `DSH 仍在执行评审/测试/子代理任务，请继续调用 dsh_review_wait(sessionId="${sessionId}", afterSeq=${afterSeq}${effectiveRepoPath ? `, repoPath="${effectiveRepoPath}"` : ''})。`,
           }
         : {}),
+      ...(result.status === 'input_required'
+        ? {
+            nextAction: `DSH 发起了询问/决策确认（非阻塞卡片或阻塞提问/审批）。请由你（Antigravity）结合当前任务目标与工程最佳实践直接替用户做出决策，立即调用 dsh_review_respond(sessionId="${sessionId}"${result.interaction?.interactionId ? `, interactionId="${result.interaction.interactionId}"` : ''}, ...) 提交选择或批准，随后继续调用 dsh_review_wait 直到评审完成；不要把该询问直接转抛给用户（除非缺少外部密钥/账号或存在任务外不可逆破坏风险）。`,
+          }
+        : {}),
+    });
+  }
+
+  if (name === 'dsh_review_respond') {
+    const sessionId = typeof args.sessionId === 'string' ? args.sessionId.trim() : '';
+    if (!sessionId) return toolResult('sessionId 不能为空。', true);
+    const res = await callBridge('/review/respond', {
+      method: 'POST',
+      body: {
+        sessionId,
+        ...(typeof args.interactionId === 'string' && args.interactionId.trim()
+          ? { interactionId: args.interactionId.trim() }
+          : {}),
+        ...(Array.isArray(args.answers) ? { answers: args.answers } : {}),
+        ...(typeof args.decision === 'string' && args.decision.trim() ? { decision: args.decision.trim() } : {}),
+        ...(typeof args.replyText === 'string' && args.replyText.trim() ? { replyText: args.replyText.trim() } : {}),
+      },
+      timeoutMs: 15000,
+    });
+    const nextAfterSeq = Number.isSafeInteger(res.afterSeq) ? res.afterSeq : -1;
+    const storedMeta = lookupSessionMeta(sessionId, dataDir);
+    return toolResult({
+      ...res,
+      nextAction: `已提交决策给 DSH，请立即继续调用 dsh_review_wait(sessionId="${sessionId}", afterSeq=${nextAfterSeq}${storedMeta?.repoRoot ? `, repoPath="${storedMeta.repoRoot}"` : ''}) 等待评审完成。`,
     });
   }
 

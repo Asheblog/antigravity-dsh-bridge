@@ -104,6 +104,25 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
       return;
     }
     if (req.method === 'POST' && req.url === '/review/wait') {
+      const hasResponded = calls.some((c) => c.url === '/review/respond' && c.body.sessionId === body.sessionId);
+      if (body.sessionId === 'dsh-sess-101' && !hasResponded) {
+        res.end(
+          JSON.stringify({
+            ok: true,
+            status: 'input_required',
+            sessionId: body.sessionId,
+            cursor: body.afterSeq + 1,
+            pendingInput: ['question'],
+            interaction: {
+              interactionId: 'q-mock-1',
+              kind: 'question',
+              questions: [{ id: 'q1', question: 'Confirm fixing lint warning too?' }],
+            },
+            messages: [],
+          }),
+        );
+        return;
+      }
       res.end(
         JSON.stringify({
           ok: true,
@@ -113,6 +132,18 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
           finalText: 'status: clean\nMerged to main and pushed.',
           turnEndReason: 'completed',
           messages: [{ seq: body.afterSeq + 2, role: 'assistant', text: 'status: clean\nMerged to main and pushed.' }],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/review/respond') {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          resolved: 'question',
+          interactionId: body.interactionId || 'q-mock-1',
+          sessionId: body.sessionId,
+          afterSeq: 10,
         }),
       );
       return;
@@ -361,6 +392,47 @@ test('MCP server supports MCP App resources/settings, strict per_task session is
       await mcp.call('tools/call', { name: 'dsh_app_clear_sessions', arguments: { all: true } })
     ).result.structuredContent.sessions;
     assert.equal(clearedAll.length, 0);
+
+    // 8. Autonomous decision loop: dsh_review_wait returns input_required -> dsh_review_respond -> completed
+    const toolsList = await mcp.call('tools/list', {});
+    assert.ok(toolsList.result.tools.some((t) => t.name === 'dsh_review_respond'));
+
+    const waitAsk = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_wait',
+          arguments: { sessionId: 'dsh-sess-101', afterSeq: 0, repoPath: workDir },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(waitAsk.status, 'input_required');
+    assert.equal(waitAsk.interaction.interactionId, 'q-mock-1');
+    assert.match(waitAsk.nextAction, /dsh_review_respond/);
+
+    const respondRes = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_respond',
+          arguments: {
+            sessionId: 'dsh-sess-101',
+            interactionId: 'q-mock-1',
+            answers: [{ id: 'q1', selected: [], custom: 'Yes, fix lint warning as well.' }],
+          },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(respondRes.resolved, 'question');
+    assert.match(respondRes.nextAction, /dsh_review_wait/);
+
+    const waitAfterRespond = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_wait',
+          arguments: { sessionId: 'dsh-sess-101', afterSeq: respondRes.afterSeq, repoPath: workDir },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(waitAfterRespond.status, 'completed');
   } finally {
     await mcp.close();
     await bridge.close();
