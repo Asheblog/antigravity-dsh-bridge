@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_FINAL_TEXT_CHARS = 6000;
 const MAX_SEEN_EVENT_IDS = 500;

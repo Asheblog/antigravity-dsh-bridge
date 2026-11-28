@@ -25,8 +25,9 @@
    - 不使用每轮都会触发的强制 Hook，仅在完成实际代码开发/修复/重构任务后按需触发；纯问答、调研、只读分析不触发。
 4. **100% 复用 DSH Desktop 真实环境**：
    - 会话直接创建/运行在 DSH Desktop 对应项目工作区下（与左侧侧边栏工作区对齐，可随时点开实时旁观或中途接管），天然沿用你配好的预设（如 `deep-ptc`）、Plugins、Skills、MCP 与子代理。
-5. **事件驱动主动推送（零轮询）+ 自动发现拉起 + 自动代决策**：
+5. **事件驱动主动推送（零轮询、抗热重载）+ 自动发现拉起 + 自动代决策**：
    - **Sidecar 事件推送唤醒**：插件内置 `dsh-code-review/notifier` Sidecar。发起评审时注册回环回调地址后即可结束等待轮次，无需 `dsh_review_wait` 循环阻塞或反复重传上下文；DSH 任务完成或遇到交互确认时，直接通过 `agentapi send-message` 自动唤醒原 Antigravity 对话（在 CLI / IDE 等未开启 Sidecar 的环境下自动降级为 `dsh_review_wait`）。
+   - **断连与热重载容错**：DSH Bridge 会将进行中的回调订阅持久化到 `~/.dsh/state/antigravity-bridge/watchers.json`，插件热重载后自动恢复监听并补推结果；若 Antigravity Sidecar 重启更换了端口或 Token，回调失败时会自动重读最新 `sidecar-endpoint.json` 并重试投递。
    - **修复残留子代理/后台服务卡死**：仅等待真正运行中的子代理（不被空闲驻留的子代理阻塞），并在主代理已输出最终结论且后台测试/服务进程超过宽限期仍未退出时自动结算完成。
    - **自动拉起与自主决策**：DSH 未启动时自动发现安装位置并拉起；若 DSH 弹出 `ask_user_question` / `ask_user` 提问卡片或工具审批确认，由 Antigravity 通过 `dsh_review_respond` 结合任务目标直接代为决策并继续推进。
    - 零外部运行时依赖（Node 22+ 原生模块），Bridge 与 Sidecar 均仅监听 `127.0.0.1` 随机端口并使用 32 字节随机 Bearer Token 鉴权。

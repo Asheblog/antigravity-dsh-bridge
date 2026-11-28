@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 export const name = 'antigravity-dsh-bridge';
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'sessions', 'llm'];
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const QUESTION_CARD_TOOLS = new Set(['ask_user', 'ask_user_question', 'question']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -21,6 +21,8 @@ function validateLoopbackCallback(cb) {
   const token = typeof cb.token === 'string' ? cb.token.trim() : '';
   const conversationId = typeof cb.conversationId === 'string' ? cb.conversationId.trim() : '';
   const repoPath = typeof cb.repoPath === 'string' && cb.repoPath.trim() ? cb.repoPath.trim() : null;
+  const sidecarEndpointPath =
+    typeof cb.sidecarEndpointPath === 'string' && cb.sidecarEndpointPath.trim() ? cb.sidecarEndpointPath.trim() : null;
   if (!url || !token || !conversationId) {
     throw Object.assign(new Error('callback requires non-empty url, token, and conversationId'), {
       statusCode: 400,
@@ -44,6 +46,7 @@ function validateLoopbackCallback(cb) {
     token,
     conversationId,
     ...(repoPath ? { repoPath } : {}),
+    ...(sidecarEndpointPath ? { sidecarEndpointPath } : {}),
   };
 }
 
@@ -269,6 +272,8 @@ function removeOwnEndpoint(endpointFile, pid, token) {
 export async function createBridgeServer(ctx, options = {}) {
   const token = options.token || randomBytes(32).toString('hex');
   const endpointFile = options.endpointPath || defaultEndpointPath();
+  const watchersFile = options.watchersPath || join(dirname(endpointFile), 'watchers.json');
+  const watcherTtlMs = options.watcherTtlMs ?? 24 * 60 * 60 * 1000;
   const settleMs = options.settleMs ?? 300;
   const pollSliceMs = options.pollSliceMs ?? 1000;
   const activeJobsGraceMs = options.activeJobsGraceMs ?? 15000;
@@ -281,9 +286,106 @@ export async function createBridgeServer(ctx, options = {}) {
   const waterfallDisposers = [];
   let disposed = false;
 
+  function loadPersistedWatchers() {
+    const out = {};
+    let pruned = false;
+    try {
+      const raw = readFileSync(watchersFile, 'utf8');
+      if (!raw.trim()) return { map: out, pruned: false };
+      const parsed = JSON.parse(raw);
+      const rawSessions = parsed?.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {};
+      const now = Date.now();
+      for (const [sid, entry] of Object.entries(rawSessions)) {
+        if (!sid || !entry || typeof entry !== 'object') {
+          pruned = true;
+          continue;
+        }
+        const updatedMs = Date.parse(entry.updatedAt);
+        if (!Number.isFinite(updatedMs) || now - updatedMs > watcherTtlMs) {
+          pruned = true;
+          continue;
+        }
+        try {
+          const cb = validateLoopbackCallback(entry.callback);
+          if (!cb) {
+            pruned = true;
+            continue;
+          }
+          out[sid] = {
+            sessionId: sid,
+            afterSeq: Number.isSafeInteger(entry.afterSeq) ? entry.afterSeq : -1,
+            callback: cb,
+            state: entry.state === 'awaiting_respond' ? 'awaiting_respond' : 'watching',
+            updatedAt: entry.updatedAt,
+          };
+        } catch {
+          pruned = true;
+        }
+      }
+    } catch {
+      /* missing or unreadable watchers.json */
+    }
+    return { map: out, pruned };
+  }
+
+  function savePersistedWatchers(map) {
+    try {
+      writeEndpointAtomic(watchersFile, { sessions: map });
+    } catch (err) {
+      ctx.get?.('logger')?.warn?.(
+        `antigravity-dsh-bridge failed to save watchers.json: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  const initialWatchers = loadPersistedWatchers();
+  const persistedWatchers = initialWatchers.map;
+  if (initialWatchers.pruned) {
+    savePersistedWatchers(persistedWatchers);
+  }
+
+  function upsertPersistedWatcher(sessionId, { afterSeq, callback, state = 'watching' }) {
+    if (disposed || !sessionId || !callback) return;
+    persistedWatchers[sessionId] = {
+      sessionId,
+      afterSeq: Number.isSafeInteger(afterSeq) ? afterSeq : -1,
+      callback,
+      state,
+      updatedAt: new Date().toISOString(),
+    };
+    savePersistedWatchers(persistedWatchers);
+  }
+
+  function removePersistedWatcher(sessionId) {
+    if (disposed || !sessionId || !(sessionId in persistedWatchers)) return;
+    delete persistedWatchers[sessionId];
+    savePersistedWatchers(persistedWatchers);
+  }
+
+  function refreshCallbackFromSidecarFile(callback) {
+    const scPath = callback?.sidecarEndpointPath;
+    if (!scPath) return null;
+    try {
+      const raw = readFileSync(scPath, 'utf8');
+      if (!raw.trim()) return null;
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.url !== 'string' || typeof parsed?.token !== 'string') return null;
+      const baseUrl = parsed.url.trim().replace(/\/+$/, '');
+      if (!baseUrl || !parsed.token.trim()) return null;
+      return validateLoopbackCallback({
+        ...callback,
+        url: `${baseUrl}/dsh-event`,
+        token: parsed.token.trim(),
+      });
+    } catch {
+      return null;
+    }
+  }
+
   async function deliverCallback(callback, payload) {
     if (!callback?.url || !callback?.token) return false;
-    const delays = [0, 500, 1500];
+    const delays = [0, 500, 1500, 3000];
+    let currentCallback = callback;
     let lastErr = null;
     for (let attempt = 0; attempt < delays.length; attempt += 1) {
       if (disposed) return false;
@@ -298,21 +400,38 @@ export async function createBridgeServer(ctx, options = {}) {
       const timer = setTimeout(() => reqAc.abort(new Error('Callback request timed out')), 10000);
       timer.unref?.();
       try {
-        const res = await fetch(callback.url, {
+        const res = await fetch(currentCallback.url, {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${callback.token}`,
+            Authorization: `Bearer ${currentCallback.token}`,
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(payload),
           signal: reqAc.signal,
         });
-        if (res.ok) return true;
+        if (res.ok) {
+          if (currentCallback !== callback && payload?.sessionId && !disposed) {
+            sessionCallbacks.set(payload.sessionId, currentCallback);
+            if (payload.sessionId in persistedWatchers) {
+              persistedWatchers[payload.sessionId].callback = currentCallback;
+              persistedWatchers[payload.sessionId].updatedAt = new Date().toISOString();
+              savePersistedWatchers(persistedWatchers);
+            }
+          }
+          return true;
+        }
         const bodyText = await res.text().catch(() => '');
         lastErr = new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`);
+        if (res.status === 401) {
+          const refreshed = refreshCallbackFromSidecarFile(currentCallback);
+          if (refreshed) currentCallback = refreshed;
+          continue;
+        }
         if (res.status >= 400 && res.status < 500) break;
       } catch (err) {
         lastErr = err;
+        const refreshed = refreshCallbackFromSidecarFile(currentCallback);
+        if (refreshed) currentCallback = refreshed;
       } finally {
         clearTimeout(timer);
       }
@@ -540,6 +659,7 @@ export async function createBridgeServer(ctx, options = {}) {
       hasAgentPresets: Boolean(ctx.get?.('agentPresets')),
       hasPermissionPresets: Boolean(ctx.get?.('permissionPresets')),
       supportsPushCallback: true,
+      activeWatchers: activeWatchers.size,
     });
   }
 
@@ -1090,6 +1210,7 @@ export async function createBridgeServer(ctx, options = {}) {
     if (existing) {
       existing.abort(new Error('Replaced by newer watcher'));
     }
+    upsertPersistedWatcher(sessionId, { afterSeq, callback, state: 'watching' });
     const watcherAc = new AbortController();
     activeWatchers.set(sessionId, watcherAc);
 
@@ -1113,6 +1234,15 @@ export async function createBridgeServer(ctx, options = {}) {
               afterSeq,
               ...result,
             });
+            if (result.status === 'completed') {
+              removePersistedWatcher(sessionId);
+            } else if (!disposed) {
+              upsertPersistedWatcher(sessionId, {
+                afterSeq: Number.isSafeInteger(result.cursor) ? result.cursor : afterSeq,
+                callback: sessionCallbacks.get(sessionId) || callback,
+                state: 'awaiting_respond',
+              });
+            }
             break;
           }
         }
@@ -1121,6 +1251,9 @@ export async function createBridgeServer(ctx, options = {}) {
           ctx.get?.('logger')?.warn?.(
             `antigravity-dsh-bridge push watcher error for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
           );
+          if (err?.code === 'session/not-found' || err?.code === 'SESSION_NOT_FOUND') {
+            removePersistedWatcher(sessionId);
+          }
         }
       } finally {
         if (activeWatchers.get(sessionId) === watcherAc) {
@@ -1417,6 +1550,8 @@ export async function createBridgeServer(ctx, options = {}) {
       existingWatcher.abort(new Error('Review cancelled'));
       activeWatchers.delete(sessionId);
     }
+    sessionCallbacks.delete(sessionId);
+    removePersistedWatcher(sessionId);
 
     if (typeof ctx.sessionController.cancel === 'function') {
       const result = await ctx.sessionController.cancel({ sessionId });
@@ -1483,6 +1618,18 @@ export async function createBridgeServer(ctx, options = {}) {
     version: VERSION,
   };
   writeEndpointAtomic(endpointFile, endpoint);
+
+  function resumePersistedWatchers() {
+    for (const entry of Object.values(persistedWatchers)) {
+      if (!entry?.sessionId || !entry?.callback) continue;
+      managedSessions.add(entry.sessionId);
+      sessionCallbacks.set(entry.sessionId, entry.callback);
+      if (entry.state === 'watching') {
+        startPushWatcher(entry.sessionId, { afterSeq: entry.afterSeq, callback: entry.callback });
+      }
+    }
+  }
+  resumePersistedWatchers();
 
   async function close() {
     if (disposed) return;

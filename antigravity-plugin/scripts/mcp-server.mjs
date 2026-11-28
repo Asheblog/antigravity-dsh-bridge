@@ -7,6 +7,7 @@ import {
   clearSessionMappings,
   getDataDir,
   getEndpointPath,
+  getSidecarEndpointPath,
   inspectGitRepo,
   listSessionMappings,
   loadSettings,
@@ -20,7 +21,7 @@ import {
 
 const SERVER_INFO = {
   name: 'dsh-code-review',
-  version: '0.5.1',
+  version: '0.5.2',
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS = ['2025-03-26', '2024-11-05'];
@@ -559,6 +560,7 @@ async function handleToolCall(name, args = {}) {
         callback = {
           url: `${sidecarProbe.endpoint.url}/dsh-event`,
           token: sidecarProbe.endpoint.token,
+          sidecarEndpointPath: getSidecarEndpointPath(),
           conversationId,
           repoPath: git.repoRoot,
         };
@@ -740,6 +742,7 @@ async function handleToolCall(name, args = {}) {
       ? {
           url: `${sidecarProbe.endpoint.url}/dsh-event`,
           token: sidecarProbe.endpoint.token,
+          sidecarEndpointPath: getSidecarEndpointPath(),
           conversationId: storedMeta.conversationId,
           ...(storedMeta.repoRoot ? { repoPath: storedMeta.repoRoot } : {}),
         }

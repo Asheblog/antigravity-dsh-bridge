@@ -597,6 +597,7 @@ test('notifier sidecar resolves agentapi, handles /dsh-event with dedup/truncati
     const startCall = bridge.calls.findLast((c) => c.url === '/review/start');
     assert.equal(startCall.body.callback.conversationId, 'conv-push');
     assert.equal(startCall.body.callback.url, `${notifier.endpoint.url}/dsh-event`);
+    assert.equal(startCall.body.callback.sidecarEndpointPath, sidecarEndpoint);
 
     // 4. dsh_review_respond re-arms push callback automatically
     const respondPush = JSON.parse(

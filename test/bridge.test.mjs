@@ -726,3 +726,130 @@ test('bridge ignores idle resident subagents, settles residual activeJobs after 
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('bridge persists watchers across hot-reload and refreshes rotated sidecar endpoint on retry', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'antigravity-dsh-reload-'));
+  const repo = join(tempRoot, 'repo');
+  const endpointPath = join(tempRoot, 'state', 'endpoint.json');
+  const watchersPath = join(tempRoot, 'state', 'watchers.json');
+  const sidecarEndpointPath = join(tempRoot, 'sidecar-endpoint.json');
+  mkdirSync(repo, { recursive: true });
+
+  const httpMod = (await import('node:http')).default;
+  const ctx = createMockHarness();
+
+  // Notifier 1 on port A / token A
+  const events1 = [];
+  const srv1 = httpMod.createServer(async (req, res) => {
+    if (req.headers.authorization !== 'Bearer tok-1') {
+      res.statusCode = 401;
+      res.end(JSON.stringify({ ok: false }));
+      return;
+    }
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    events1.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    res.setHeader('Content-Type', 'application/json');
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((r) => srv1.listen(0, '127.0.0.1', r));
+  const port1 = srv1.address().port;
+  writeFileSync(
+    sidecarEndpointPath,
+    JSON.stringify({ url: `http://127.0.0.1:${port1}`, token: 'tok-1', pid: process.pid }),
+    'utf8',
+  );
+
+  // Hold session in running state while bridgeA runs
+  let holdRunning = true;
+  ctx.setWaitHandler(async (_req, signal) => {
+    while (holdRunning && !signal.aborted) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    if (signal.aborted) throw signal.reason || new Error('aborted');
+    return { reason: 'idle', state: { cursor: 0, pendingInput: [] }, output: { messages: [] } };
+  });
+
+  const bridgeA = await createBridgeServer(ctx, { endpointPath, watchersPath, settleMs: 15, pollSliceMs: 20 });
+  let bridgeB = null;
+  let srv2 = null;
+
+  try {
+    const startRes = await reqJson(bridgeA.endpoint.url, bridgeA.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Reload resilience test',
+      callback: {
+        url: `http://127.0.0.1:${port1}/dsh-event`,
+        token: 'tok-1',
+        sidecarEndpointPath,
+        conversationId: 'conv-reload-1',
+        repoPath: repo,
+      },
+    });
+    assert.equal(startRes.status, 200);
+    assert.equal(startRes.json.pushRegistered, true);
+    const sid = startRes.json.sessionId;
+    const agent = ctx.agents.get(sid);
+
+    assert.equal(existsSync(watchersPath), true);
+    const persistedBefore = JSON.parse(readFileSync(watchersPath, 'utf8'));
+    assert.equal(persistedBefore.sessions[sid].state, 'watching');
+
+    // Simulate DSH plugin hot-reload AND Sidecar restarting on new port/token
+    await bridgeA.close();
+    await new Promise((r) => srv1.close(r));
+
+    const events2 = [];
+    srv2 = httpMod.createServer(async (req, res) => {
+      assert.equal(req.headers.authorization, 'Bearer tok-2');
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      events2.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise((r) => srv2.listen(0, '127.0.0.1', r));
+    const port2 = srv2.address().port;
+    writeFileSync(
+      sidecarEndpointPath,
+      JSON.stringify({ url: `http://127.0.0.1:${port2}`, token: 'tok-2', pid: process.pid }),
+      'utf8',
+    );
+
+    // Session finishes while bridge is reloading
+    agent.session.pushEvent({
+      type: 'assistant/message',
+      data: { message: { content: [{ type: 'text', text: 'Completed across reload!' }] } },
+    });
+    agent.session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+    holdRunning = false;
+    ctx.setWaitHandler(null);
+
+    // New bridge instance comes online -> auto-resumes watchers.json, refreshes sidecar endpoint, delivers event
+    bridgeB = await createBridgeServer(ctx, { endpointPath, watchersPath, settleMs: 15, pollSliceMs: 20 });
+
+    const deadline = Date.now() + 4000;
+    while (events2.length < 1 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(events1.length, 0);
+    assert.equal(events2.length, 1);
+    assert.equal(events2[0].event, 'completed');
+    assert.equal(events2[0].sessionId, sid);
+    assert.equal(events2[0].conversationId, 'conv-reload-1');
+    assert.equal(events2[0].finalText, 'Completed across reload!');
+
+    // Persisted watcher is cleaned up after delivery
+    const persistedAfter = JSON.parse(readFileSync(watchersPath, 'utf8'));
+    assert.equal(persistedAfter.sessions[sid], undefined);
+  } finally {
+    holdRunning = false;
+    if (bridgeB) await bridgeB.close();
+    await new Promise((r) => {
+      if (srv1.listening) srv1.close(r);
+      else r();
+    });
+    if (srv2) await new Promise((r) => srv2.close(r));
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
