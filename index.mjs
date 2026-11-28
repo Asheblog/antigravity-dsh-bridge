@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 export const name = 'antigravity-dsh-bridge';
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'sessions', 'llm'];
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const QUESTION_CARD_TOOLS = new Set(['ask_user', 'ask_user_question', 'question']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);

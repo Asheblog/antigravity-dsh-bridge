@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { discoverDshExecutable, ensureBridgeOnline, launchDshExecutable } from '../antigravity-plugin/scripts/dsh-launcher.mjs';
@@ -623,6 +623,63 @@ test('notifier sidecar resolves agentapi, handles /dsh-event with dedup/truncati
     assert.equal(forcedWait.deliveryMode, 'wait');
     assert.equal(forcedWait.pushActive, false);
     assert.equal(forcedWait.pushUnavailableReason, 'forced_wait');
+
+    await notifier.close();
+    assert.equal(existsSync(sidecarEndpoint), false);
+
+    // 6. Regression test: spawning `node notifier.mjs` via relative arg in sidecar dir works on Windows drive-case paths
+    const spawnedEndpoint = join(tempRoot, 'spawned-sidecar-endpoint.json');
+    const sidecarDir = join(REPO_ROOT, 'antigravity-plugin', 'sidecars', 'notifier');
+    const spawned = spawn(process.execPath, ['notifier.mjs'], {
+      cwd: sidecarDir,
+      env: {
+        ...process.env,
+        DSH_SIDECAR_ENDPOINT: spawnedEndpoint,
+        ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:45679',
+        ANTIGRAVITY_CSRF_TOKEN: 'csrf-spawn',
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    try {
+      const waitEpDeadline = Date.now() + 5000;
+      let parsedEp = null;
+      while (Date.now() < waitEpDeadline) {
+        if (existsSync(spawnedEndpoint)) {
+          try {
+            const candidate = JSON.parse(readFileSync(spawnedEndpoint, 'utf8'));
+            if (candidate?.url && candidate?.token) {
+              parsedEp = candidate;
+              break;
+            }
+          } catch {
+            /* wait for atomic rename completion */
+          }
+        }
+        await new Promise((r) => setTimeout(r, 30));
+      }
+      assert.ok(parsedEp, 'spawned notifier.mjs must write sidecar-endpoint.json');
+
+      const spawnedHealthRes = await fetch(`${parsedEp.url}/health`, {
+        headers: { Authorization: `Bearer ${parsedEp.token}` },
+      });
+      assert.equal(spawnedHealthRes.status, 200);
+      const spawnedHealth = await spawnedHealthRes.json();
+      assert.equal(spawnedHealth.ok, true);
+      assert.equal(spawnedHealth.hasLsAddress, true);
+    } finally {
+      await new Promise((resolveExit) => {
+        if (spawned.exitCode !== null || spawned.killed) {
+          resolveExit();
+          return;
+        }
+        spawned.once('exit', resolveExit);
+        spawned.kill();
+      });
+      if (process.platform !== 'win32') {
+        assert.equal(existsSync(spawnedEndpoint), false);
+      }
+    }
   } finally {
     await mcp.close();
     await notifier.close();

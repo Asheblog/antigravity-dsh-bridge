@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -243,8 +243,20 @@ export function runInstaller(argv = process.argv.slice(2)) {
   return result;
 }
 
+function normalizeEntryPath(targetPath) {
+  const abs = resolve(targetPath);
+  let real = abs;
+  try {
+    real = realpathSync(abs);
+  } catch {
+    real = abs;
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
 const isEntrypoint =
-  typeof process.argv[1] === 'string' && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
+  typeof process.argv[1] === 'string' &&
+  normalizeEntryPath(fileURLToPath(import.meta.url)) === normalizeEntryPath(process.argv[1]);
 
 if (isEntrypoint) {
   const out = runInstaller(process.argv.slice(2));

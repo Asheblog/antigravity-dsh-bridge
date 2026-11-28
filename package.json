@@ -1,6 +1,6 @@
 {
   "name": "antigravity-dsh-bridge",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Local authenticated HTTP bridge inside DeepSeek Harness Desktop for Antigravity MCP automated code review. Note: installing inside DSH alone has no effect; you must also install the companion Antigravity MCP plugin (see GitHub README for one-prompt setup).",
   "type": "module",
   "license": "MIT",

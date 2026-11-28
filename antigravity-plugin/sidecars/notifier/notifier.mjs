@@ -1,12 +1,12 @@
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_FINAL_TEXT_CHARS = 6000;
 const MAX_SEEN_EVENT_IDS = 500;
@@ -305,14 +305,35 @@ export async function createNotifierServer(options = {}) {
   return { server, endpoint, endpointFile, close };
 }
 
+function normalizeFilePath(targetPath) {
+  const abs = resolve(targetPath);
+  let real = abs;
+  try {
+    real = realpathSync(abs);
+  } catch {
+    real = abs;
+  }
+  return process.platform === 'win32' ? real.toLowerCase() : real;
+}
+
 const isEntrypoint =
-  typeof process.argv[1] === 'string' && resolve(fileURLToPath(import.meta.url)) === resolve(process.argv[1]);
+  typeof process.argv[1] === 'string' &&
+  normalizeFilePath(fileURLToPath(import.meta.url)) === normalizeFilePath(process.argv[1]);
 
 if (isEntrypoint) {
-  const srv = await createNotifierServer();
-  const shutdown = () => {
-    void srv.close().finally(() => process.exit(0));
-  };
-  process.on('SIGINT', shutdown);
-  process.on('SIGTERM', shutdown);
+  createNotifierServer()
+    .then((srv) => {
+      console.log(
+        `[dsh-code-review/notifier] listening on ${srv.endpoint.url} (hasLsAddress=${Boolean(process.env.ANTIGRAVITY_LS_ADDRESS)})`,
+      );
+      const shutdown = () => {
+        void srv.close().finally(() => process.exit(0));
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+    })
+    .catch((err) => {
+      console.error('[dsh-code-review/notifier] failed to start:', err);
+      process.exit(1);
+    });
 }
