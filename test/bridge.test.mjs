@@ -741,8 +741,11 @@ test('bridge persists watchers across hot-reload and refreshes rotated sidecar e
 
   // Notifier 1 on port A / token A
   const events1 = [];
+  let rejectedByOldEndpoint = 0;
+  let oldEndpointRotated = false;
   const srv1 = httpMod.createServer(async (req, res) => {
-    if (req.headers.authorization !== 'Bearer tok-1') {
+    if (oldEndpointRotated || req.headers.authorization !== 'Bearer tok-1') {
+      rejectedByOldEndpoint += 1;
       res.statusCode = 401;
       res.end(JSON.stringify({ ok: false }));
       return;
@@ -798,7 +801,7 @@ test('bridge persists watchers across hot-reload and refreshes rotated sidecar e
 
     // Simulate DSH plugin hot-reload AND Sidecar restarting on new port/token
     await bridgeA.close();
-    await new Promise((r) => srv1.close(r));
+    oldEndpointRotated = true;
 
     const events2 = [];
     srv2 = httpMod.createServer(async (req, res) => {
@@ -834,6 +837,7 @@ test('bridge persists watchers across hot-reload and refreshes rotated sidecar e
       await new Promise((r) => setTimeout(r, 20));
     }
     assert.equal(events1.length, 0);
+    assert.equal(rejectedByOldEndpoint, 1);
     assert.equal(events2.length, 1);
     assert.equal(events2[0].event, 'completed');
     assert.equal(events2[0].sessionId, sid);
@@ -865,6 +869,46 @@ async function waitUntil(predicate, timeoutMs = 4000, intervalMs = 15) {
   return await predicate();
 }
 
+test('bridge replays the same event when reloaded before its first callback response', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'antigravity-dsh-before-ack-'));
+  const repo = join(root, 'repo');
+  mkdirSync(repo);
+  const ctx = createMockHarness();
+  const received = [];
+  const receiver = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    received.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    if (received.length > 1) res.end();
+  });
+  let bridge;
+  t.after(async () => {
+    await bridge?.close();
+    receiver.closeAllConnections();
+    await new Promise((r) => receiver.close(r));
+    rmSync(root, { recursive: true, force: true });
+  });
+  await new Promise((r) => receiver.listen(0, '127.0.0.1', r));
+  const options = { endpointPath: join(root, 'state', 'endpoint.json'), settleMs: 5, callbackRetryDelaysMs: [0] };
+  bridge = await createBridgeServer(ctx, options);
+  const { json } = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+    cwd: repo,
+    prompt: 'Reload before callback confirmation',
+    callback: {
+      url: `http://127.0.0.1:${receiver.address().port}/dsh-event`,
+      token: 'before-ack-token',
+      conversationId: 'conv-before-ack',
+    },
+  });
+  const agent = ctx.agents.get(json.sessionId);
+  agent.session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+  assert.equal(await waitUntil(() => received.length === 1), true);
+  await bridge.close();
+  bridge = await createBridgeServer(ctx, options);
+  assert.equal(await waitUntil(() => received.length === 2), true);
+  assert.deepEqual(received[1], received[0]);
+});
+
 test('bridge queues pending_delivery on failure, refreshes rotated sidecar with same eventId, and writes redacted bridge.log', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'antigravity-dsh-pending-'));
   const repo = join(tempRoot, 'repo');
@@ -886,7 +930,7 @@ test('bridge queues pending_delivery on failure, refreshes rotated sidecar with 
       JSON.stringify({
         ok: false,
         code: 'INTERNAL_ERROR',
-        error: 'agentapi exited 1: Bearer secret-tok-alpha',
+        error: `agentapi exited 1: Bearer secret-tok-alpha ${'x'.repeat(551)} secret-tok-alpha`,
         stderr: 'connection refused',
         exitCode: 1,
       }),
@@ -945,6 +989,9 @@ test('bridge queues pending_delivery on failure, refreshes rotated sidecar with 
     assert.equal(persisted.pendingPayload.event, 'completed');
     assert.equal(persisted.pendingPayload.sessionId, sid);
     assert.ok(persisted.pendingPayload.eventId);
+    assert.match(persisted.lastError, /agentapi exited 1/);
+    assert.equal(persisted.lastError.includes('secret-tok-'), false);
+    assert.doesNotMatch(readFileSync(logPath, 'utf8'), /secret-tok-/);
     assert.ok(seenFailedIds.length >= 2);
     for (const id of seenFailedIds) assert.equal(id, persisted.pendingPayload.eventId);
 
@@ -1106,9 +1153,9 @@ test('pending_delivery survives bridge hot-reload for completed and input_requir
     const eventId2 = persistedBoth.s2.pendingPayload.eventId;
 
     // Hot-reload bridgeA -> bridgeB while watchers.json holds pending_delivery
-    const qRejection = assert.rejects(qPromise, /Bridge shutting down/);
-    await bridgeA.close();
-    await qRejection;
+    // Observe a rejection immediately so cleanup remains safe if the bridge cancels the live question.
+    const questionOutcome = qPromise.then((answer) => ({ answer }), (error) => ({ error }));
+    await bridgeA.close({ preserveInteractions: true });
     await new Promise((r) => srv1.close(r));
 
     const persistedAcrossClose = JSON.parse(readFileSync(watchersPath, 'utf8'));
@@ -1166,6 +1213,16 @@ test('pending_delivery survives bridge hot-reload for completed and input_requir
 
     const healthAfter = await reqJson(bridgeB.endpoint.url, bridgeB.endpoint.token, 'GET', '/health');
     assert.equal(healthAfter.json.pendingDeliveries, 0);
+    const followupsBeforeRespond = agent1.followupCalls;
+    const response = await reqJson(bridgeB.endpoint.url, bridgeB.endpoint.token, 'POST', '/review/respond', {
+      sessionId: sid1,
+      interactionId: byEventId.get(eventId1).interaction.interactionId,
+      replyText: 'Yes',
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.resolved, 'question');
+    assert.deepEqual(await questionOutcome, { answer: { answers: [{ id: 'q1', selected: ['Yes'] }] } });
+    assert.equal(agent1.followupCalls, followupsBeforeRespond);
   } finally {
     holdWait = false;
     if (bridgeB) await bridgeB.close();
@@ -1188,12 +1245,14 @@ test('GET /health nudges sleeping pending_delivery retry (<500ms after /health)'
 
   const ctx = createMockHarness();
   let shouldSucceed = false;
+  let failedAttempts = 0;
   const delivered = [];
   const srv = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     if (!shouldSucceed) {
+      failedAttempts += 1;
       res.writeHead(500, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'not ready yet' }));
       return;
@@ -1260,6 +1319,30 @@ test('GET /health nudges sleeping pending_delivery retry (<500ms after /health)'
       return parsed.sessions?.[sid] === undefined;
     });
     assert.equal(cleaned, true);
+
+    // A new event may be nudged once, but health polling must not erase its backoff.
+    shouldSucceed = false;
+    const second = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+      cwd: repo,
+      prompt: 'Health polling test',
+      callback: {
+        url: `http://127.0.0.1:${port}/dsh-event`,
+        token: 'nudge-tok-1',
+        conversationId: 'conv-nudge-2',
+      },
+    });
+    const secondId = second.json.sessionId;
+    ctx.agents.get(secondId).session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+    const retryCount = () => JSON.parse(readFileSync(watchersPath, 'utf8')).sessions[secondId]?.retryCount;
+    assert.equal(await waitUntil(() => retryCount() === 1), true);
+    const previousFailures = failedAttempts;
+    await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'GET', '/health');
+    assert.equal(await waitUntil(() => retryCount() === 2), true);
+    for (let i = 0; i < 3; i++) {
+      await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'GET', '/health');
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.equal(failedAttempts, previousFailures + 1);
   } finally {
     await bridge.close();
     await new Promise((r) => srv.close(r));
@@ -1364,20 +1447,18 @@ test('bridge treats 400/413/422 as fatal, expires stale pending_delivery after m
   mkdirSync(repo, { recursive: true });
 
   const ctx = createMockHarness();
-  let mode = 'fatal';
+  let mode = 400;
   let requestCount = 0;
   const srv = http.createServer(async (req, res) => {
     for await (const _chunk of req) {
       /* drain */
     }
     requestCount += 1;
-    if (mode === 'fatal') {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: false, error: 'bad payload' }));
-      return;
-    }
-    res.writeHead(503, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ ok: false, error: 'unavailable' }));
+    res.writeHead(mode, {
+      'Content-Type': 'application/json',
+      ...(mode === 307 && { Location: '/different-target' }),
+    });
+    res.end(JSON.stringify({ ok: false, error: `Callback rejected with ${mode}` }));
   });
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const port = srv.address().port;
@@ -1396,32 +1477,28 @@ test('bridge treats 400/413/422 as fatal, expires stale pending_delivery after m
   });
 
   try {
-    // 1. Fatal 400 stops immediately without queuing pending_delivery
-    const startFatal = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
-      cwd: repo,
-      prompt: 'Fatal 400 test',
-      callback: {
-        url: `http://127.0.0.1:${port}/dsh-event`,
-        token: 'fatal-tok-1',
-        conversationId: 'conv-fatal-1',
-      },
-    });
-    const fatalSid = startFatal.json.sessionId;
-    const fatalAgent = ctx.agents.get(fatalSid);
-    fatalAgent.session.pushEvent({
-      type: 'assistant/message',
-      data: { message: { content: [{ type: 'text', text: 'Fatal output' }] } },
-    });
-    fatalAgent.session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+    for (const status of [400, 404, 307]) {
+      mode = status;
+      const previousCount = requestCount;
+      const startFatal = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
+        cwd: repo,
+        prompt: `Non-retryable ${status} test`,
+        callback: {
+          url: `http://127.0.0.1:${port}/dsh-event`,
+          token: 'fatal-tok-1',
+          conversationId: 'conv-fatal-1',
+        },
+      });
+      const fatalSid = startFatal.json.sessionId;
+      ctx.agents.get(fatalSid).session.pushEvent({ type: 'turn/end', data: { reason: 'completed' } });
+      assert.equal(await waitUntil(() => !JSON.parse(readFileSync(watchersPath, 'utf8')).sessions[fatalSid]), true);
+      assert.equal(requestCount, previousCount + 1);
+      const health = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'GET', '/health');
+      assert.equal(health.json.pendingDeliveries, 0);
+    }
 
-    await waitUntil(() => requestCount >= 1);
-    await new Promise((r) => setTimeout(r, 80));
-    assert.equal(requestCount, 1);
-    const health1 = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'GET', '/health');
-    assert.equal(health1.json.pendingDeliveries, 0);
-
-    // 2. Retryable 503 expires after pendingDeliveryMaxAgeMs
-    mode = 'unavailable';
+    // Retryable 503 expires after pendingDeliveryMaxAgeMs.
+    mode = 503;
     const startExp = await reqJson(bridge.endpoint.url, bridge.endpoint.token, 'POST', '/review/start', {
       cwd: repo,
       prompt: 'Expire test',

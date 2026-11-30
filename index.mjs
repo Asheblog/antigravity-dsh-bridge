@@ -11,6 +11,9 @@ const VERSION = '0.5.3';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const QUESTION_CARD_TOOLS = new Set(['ask_user', 'ask_user_question', 'question']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
+const LOCAL_INTERACTION_ID = /^[qa]-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+// Keep live waiters with the host service, not with one hot-reloaded HTTP server.
+const pendingInteractionsByHost = (globalThis[Symbol.for('antigravity-dsh-bridge.pending-interactions')] ??= new WeakMap());
 
 function validateLoopbackCallback(cb) {
   if (cb === undefined || cb === null) return null;
@@ -291,7 +294,12 @@ export async function createBridgeServer(ctx, options = {}) {
   const pendingDeliveryMaxAgeMs = options.pendingDeliveryMaxAgeMs ?? 15 * 60 * 1000;
   const activeWaits = new Set();
   const managedSessions = new Set();
-  const pendingInteractions = new Map();
+  const host = ctx.sessionController ?? ctx;
+  const hostInteractions = pendingInteractionsByHost.get(host) ?? new Map();
+  pendingInteractionsByHost.set(host, hostInteractions);
+  const interactionScope = resolve(endpointFile);
+  const pendingInteractions = hostInteractions.get(interactionScope) ?? new Map();
+  hostInteractions.set(interactionScope, pendingInteractions);
   const interactionWaiters = new Map();
   const sessionCallbacks = new Map();
   const activeWatchers = new Map();
@@ -311,20 +319,16 @@ export async function createBridgeServer(ctx, options = {}) {
   }
 
   function sanitizeLogMessage(message, extraTokens = []) {
-    let text = String(message ?? '').replace(/[\r\n]+/g, ' ').trim();
-    text = text.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+    const text = String(message ?? '').replace(/[\r\n]+/g, ' ').trim();
     const secrets = new Set();
     if (typeof token === 'string' && token.length > 0) secrets.add(token);
     for (const t of knownCallbackTokens) secrets.add(t);
     for (const t of extraTokens) {
       if (typeof t === 'string' && t.trim()) secrets.add(t.trim());
     }
-    for (const secret of secrets) {
-      if (secret.length >= 5) {
-        text = text.replaceAll(secret, '[REDACTED]');
-      }
-    }
-    return text;
+    const known = [...secrets].sort((a, b) => b.length - a.length).map((s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+    const pattern = new RegExp(['\\bBearer\\s+\\S+', ...known].join('|'), 'gi');
+    return text.replace(pattern, (value) => /^Bearer\s/i.test(value) ? 'Bearer [REDACTED]' : '[REDACTED]');
   }
 
   function appendBridgeLog(level, message, extraTokens = []) {
@@ -410,7 +414,7 @@ export async function createBridgeServer(ctx, options = {}) {
             entry.state === 'awaiting_respond' || entry.state === 'pending_delivery' || entry.state === 'watching'
               ? entry.state
               : 'watching';
-          if (state === 'pending_delivery') {
+          if (state === 'pending_delivery' || entry.state === 'delivering') {
             if (!isValidPendingPayload(entry.pendingPayload)) {
               pruned = true;
               continue;
@@ -432,7 +436,7 @@ export async function createBridgeServer(ctx, options = {}) {
               pendingPayload: entry.pendingPayload,
               firstFailedAt,
               retryCount: Number.isSafeInteger(entry.retryCount) && entry.retryCount >= 0 ? entry.retryCount : 0,
-              lastError: typeof entry.lastError === 'string' ? entry.lastError : null,
+              lastError: typeof entry.lastError === 'string' ? sanitizeLogMessage(entry.lastError, [cb.token]) : null,
               updatedAt: entry.updatedAt,
             };
           } else {
@@ -481,7 +485,7 @@ export async function createBridgeServer(ctx, options = {}) {
       state,
       updatedAt: new Date().toISOString(),
     };
-    if (state === 'pending_delivery') {
+    if (state === 'pending_delivery' || state === 'delivering') {
       if (pendingPayload !== undefined) entry.pendingPayload = pendingPayload;
       if (firstFailedAt !== undefined) entry.firstFailedAt = firstFailedAt;
       if (retryCount !== undefined) entry.retryCount = retryCount;
@@ -520,8 +524,9 @@ export async function createBridgeServer(ctx, options = {}) {
   }
 
   const FATAL_CALLBACK_STATUSES = new Set([400, 413, 422]);
+  const ENDPOINT_MISMATCH_STATUSES = new Set([403, 404, 405]);
 
-  function formatCallbackHttpError(status, bodyText) {
+  function formatCallbackHttpError(status, bodyText, secrets) {
     const parsed = parseJsonSafe(bodyText);
     if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string' && parsed.error.trim()) {
       const parts = [parsed.error.trim()];
@@ -534,10 +539,10 @@ export async function createBridgeServer(ctx, options = {}) {
       }
       if (parsed.exitCode !== undefined && parsed.exitCode !== null) parts.push(`exitCode=${parsed.exitCode}`);
       if (parsed.signal) parts.push(`signal=${parsed.signal}`);
-      return `HTTP ${status}: ${parts.join(' | ').slice(0, 600)}`;
+      return `HTTP ${status}: ${sanitizeLogMessage(parts.join(' | '), secrets).slice(0, 600)}`;
     }
-    const trimmed = typeof bodyText === 'string' ? bodyText.trim() : '';
-    return `HTTP ${status}${trimmed ? `: ${trimmed.slice(0, 600)}` : ''}`;
+    const trimmed = sanitizeLogMessage(bodyText, secrets).slice(0, 600);
+    return `HTTP ${status}${trimmed ? `: ${trimmed}` : ''}`;
   }
 
   async function deliverCallback(callback, payload, { delays = callbackRetryDelaysMs, signal } = {}) {
@@ -603,6 +608,7 @@ export async function createBridgeServer(ctx, options = {}) {
             'Content-Type': 'application/json',
           },
           body: JSON.stringify(payload),
+          redirect: 'manual',
           signal: reqAc.signal,
         });
         if (res.ok) {
@@ -612,19 +618,11 @@ export async function createBridgeServer(ctx, options = {}) {
             `Callback delivered sessionId=${payload?.sessionId ?? 'unknown'} event=${payload?.event ?? 'unknown'} eventId=${payload?.eventId ?? 'unknown'} attempt=${attempt + 1}/${retryDelays.length} url=${currentCallback.url}`,
             [callback?.token, currentCallback?.token],
           );
-          if (currentCallback !== callback && payload?.sessionId && !disposed) {
-            sessionCallbacks.set(payload.sessionId, currentCallback);
-            if (payload.sessionId in persistedWatchers) {
-              persistedWatchers[payload.sessionId].callback = currentCallback;
-              persistedWatchers[payload.sessionId].updatedAt = new Date().toISOString();
-              savePersistedWatchers(persistedWatchers);
-            }
-          }
           return { ok: true, callback: currentCallback, attempts };
         }
 
         const bodyText = await res.text().catch(() => '');
-        lastErrMsg = formatCallbackHttpError(res.status, bodyText);
+        lastErrMsg = formatCallbackHttpError(res.status, bodyText, [callback.token, currentCallback.token]);
         appendBridgeLog(
           'warn',
           `Callback attempt failed sessionId=${payload?.sessionId ?? 'unknown'} event=${payload?.event ?? 'unknown'} eventId=${payload?.eventId ?? 'unknown'} attempt=${attempt + 1}/${retryDelays.length} url=${currentCallback.url} error=${lastErrMsg}`,
@@ -637,9 +635,12 @@ export async function createBridgeServer(ctx, options = {}) {
         const refreshed = refreshCallbackFromSidecarFile(currentCallback);
         if (refreshed && (refreshed.url !== currentCallback.url || refreshed.token !== currentCallback.token)) {
           currentCallback = refreshed;
+        } else if (ENDPOINT_MISMATCH_STATUSES.has(res.status) || (res.status >= 300 && res.status < 400)) {
+          fatal = true;
+          break;
         }
       } catch (err) {
-        lastErrMsg = err instanceof Error ? err.message : String(err);
+        lastErrMsg = sanitizeLogMessage(err instanceof Error ? err.message : String(err), [callback.token, currentCallback.token]);
         appendBridgeLog(
           'warn',
           `Callback attempt failed sessionId=${payload?.sessionId ?? 'unknown'} event=${payload?.event ?? 'unknown'} eventId=${payload?.eventId ?? 'unknown'} attempt=${attempt + 1}/${retryDelays.length} url=${currentCallback.url} error=${lastErrMsg}`,
@@ -676,33 +677,20 @@ export async function createBridgeServer(ctx, options = {}) {
     cancelPendingDelivery(sessionId, 'Rescheduled');
     const retryAc = new AbortController();
     let sleepWake = null;
-    let pendingNudge = false;
-    let inAttempt = false;
+    let nudgeNotBefore = 0;
     let shouldSleepBeforeAttempt = !immediate;
-    let awaitingSleep = shouldSleepBeforeAttempt;
 
-    const nudge = () => {
-      if (disposed || retryAc.signal.aborted) return;
-      if (sleepWake) {
-        sleepWake();
-      } else if (inAttempt || awaitingSleep) {
-        pendingNudge = true;
-      }
-    };
+    const nudge = () => sleepWake?.();
 
     const entry = { ac: retryAc, nudge };
     pendingDeliveryRetries.set(sessionId, entry);
 
     async function sleepInterruptible(ms) {
-      awaitingSleep = false;
       if (ms <= 0) return;
       if (retryAc.signal.aborted) {
         throw retryAc.signal.reason || new Error('Aborted');
       }
-      if (pendingNudge) {
-        pendingNudge = false;
-        return;
-      }
+      const scheduledAt = Date.now() + ms;
       let timer = null;
       let onAbort = null;
       let wakeEarly = null;
@@ -720,7 +708,12 @@ export async function createBridgeServer(ctx, options = {}) {
             sleepWake = null;
             resolveSleep();
           };
-          sleepWake = wakeEarly;
+          sleepWake = () => {
+            if (Date.now() < nudgeNotBefore) return;
+            // One expedited attempt per backoff window, even when health is polled.
+            nudgeNotBefore = scheduledAt;
+            wakeEarly();
+          };
           timer = setTimeout(wakeEarly, ms);
           timer.unref?.();
           retryAc.signal.addEventListener('abort', onAbort, { once: true });
@@ -728,7 +721,7 @@ export async function createBridgeServer(ctx, options = {}) {
       } finally {
         if (timer !== null) clearTimeout(timer);
         if (onAbort) retryAc.signal.removeEventListener('abort', onAbort);
-        if (sleepWake === wakeEarly) sleepWake = null;
+        sleepWake = null;
       }
     }
 
@@ -757,20 +750,9 @@ export async function createBridgeServer(ctx, options = {}) {
           }
 
           if (shouldSleepBeforeAttempt) {
-            awaitingSleep = true;
-            if (pendingNudge) {
-              pendingNudge = false;
-              awaitingSleep = false;
-            } else {
-              const retryCount = Number.isSafeInteger(record.retryCount) ? record.retryCount : 1;
-              const backoffIdx = Math.max(0, Math.min(pendingDeliveryBackoffMs.length - 1, retryCount - 1));
-              const sleepMs = Math.min(pendingDeliveryBackoffMs[backoffIdx], remainingTtlMs);
-              if (sleepMs > 0) {
-                await sleepInterruptible(sleepMs);
-              } else {
-                awaitingSleep = false;
-              }
-            }
+            const retryCount = Number.isSafeInteger(record.retryCount) ? record.retryCount : 1;
+            const backoffIdx = Math.max(0, Math.min(pendingDeliveryBackoffMs.length - 1, retryCount - 1));
+            await sleepInterruptible(Math.min(pendingDeliveryBackoffMs[backoffIdx], remainingTtlMs));
             shouldSleepBeforeAttempt = false;
             continue;
           }
@@ -780,16 +762,10 @@ export async function createBridgeServer(ctx, options = {}) {
           const attemptCb = refreshed || record.callback;
           rememberCallbackToken(attemptCb);
 
-          inAttempt = true;
-          let delivery;
-          try {
-            delivery = await deliverCallback(attemptCb, record.pendingPayload, {
-              delays: [0],
-              signal: retryAc.signal,
-            });
-          } finally {
-            inAttempt = false;
-          }
+          const delivery = await deliverCallback(attemptCb, record.pendingPayload, {
+            delays: [0],
+            signal: retryAc.signal,
+          });
 
           if (disposed || retryAc.signal.aborted) break;
           const latestRecord = persistedWatchers[sessionId];
@@ -844,7 +820,6 @@ export async function createBridgeServer(ctx, options = {}) {
             `pending_delivery retry failed; nextSleepMs=${nextSleepMs} sessionId=${sessionId} event=${latestRecord.pendingPayload.event} eventId=${latestRecord.pendingPayload.eventId} retryCount=${nextRetryCount} error=${delivery.error}`,
             [latestRecord.callback?.token, delivery.callback?.token],
           );
-          awaitingSleep = true;
         }
       } catch (err) {
         if (!retryAc.signal.aborted && !disposed) {
@@ -1679,6 +1654,15 @@ export async function createBridgeServer(ctx, options = {}) {
               afterSeq,
               ...result,
             };
+            const nextAfterSeq =
+              result.status === 'input_required' && Number.isSafeInteger(result.cursor) ? result.cursor : afterSeq;
+            // Keep the event ID even if shutdown interrupts the first callback before its acknowledgement.
+            upsertPersistedWatcher(sessionId, {
+              afterSeq: nextAfterSeq,
+              callback: activeCb,
+              state: 'delivering',
+              pendingPayload: payload,
+            });
             const delivery = await deliverCallback(activeCb, payload, {
               delays: callbackRetryDelaysMs,
               signal: watcherAc.signal,
@@ -1712,8 +1696,6 @@ export async function createBridgeServer(ctx, options = {}) {
                 });
               }
             } else {
-              const nextAfterSeq =
-                result.status === 'input_required' && Number.isSafeInteger(result.cursor) ? result.cursor : afterSeq;
               sessionCallbacks.set(sessionId, delivery.callback);
               upsertPersistedWatcher(sessionId, {
                 afterSeq: nextAfterSeq,
@@ -1977,6 +1959,14 @@ export async function createBridgeServer(ctx, options = {}) {
       }
     }
 
+    if (requestedId && LOCAL_INTERACTION_ID.test(requestedId)) {
+      return sendJson(res, 409, {
+        ok: false,
+        code: 'INTERACTION_NOT_PENDING',
+        error: 'This bridge interaction is no longer pending; refresh the review state before responding.',
+      });
+    }
+
     // Fallback 2: deep-ptc question card or general followup decision
     let targetAgent = agent;
     if (!targetAgent) {
@@ -2137,6 +2127,13 @@ export async function createBridgeServer(ctx, options = {}) {
         );
         startPushWatcher(entry.sessionId, { afterSeq: entry.afterSeq, callback: entry.callback });
       } else if (entry.state === 'pending_delivery') {
+        const interactionId = entry.pendingPayload?.interaction?.interactionId;
+        if (entry.pendingPayload.event === 'input_required' && LOCAL_INTERACTION_ID.test(interactionId ?? '') &&
+            pendingInteractions.get(interactionId)?.sessionId !== entry.sessionId) {
+          appendBridgeLog('info', `Rechecking sessionId=${entry.sessionId} after its local interaction ended`);
+          startPushWatcher(entry.sessionId, { afterSeq: entry.pendingPayload.afterSeq, callback: entry.callback });
+          continue;
+        }
         appendBridgeLog(
           'info',
           `Resuming watcher sessionId=${entry.sessionId} state=pending_delivery event=${entry.pendingPayload?.event} eventId=${entry.pendingPayload?.eventId} retryCount=${entry.retryCount ?? 0}`,
@@ -2154,7 +2151,7 @@ export async function createBridgeServer(ctx, options = {}) {
   }
   resumePersistedWatchers();
 
-  async function close() {
+  async function close({ preserveInteractions = false } = {}) {
     if (disposed) return;
     disposed = true;
     for (const watcherAc of activeWatchers.values()) {
@@ -2174,11 +2171,12 @@ export async function createBridgeServer(ctx, options = {}) {
       }
     }
     waterfallDisposers.length = 0;
-    for (const entry of pendingInteractions.values()) {
+    for (const [id, entry] of pendingInteractions) {
+      if (preserveInteractions && Object.hasOwn(persistedWatchers, entry.sessionId)) continue;
+      pendingInteractions.delete(id);
       entry.cleanup?.();
       entry.reject?.(new Error('Bridge shutting down'));
     }
-    pendingInteractions.clear();
     for (const ac of activeWaits) {
       ac.abort(new Error('Bridge shutting down'));
     }
@@ -2211,6 +2209,7 @@ export function apply(ctx) {
 
   ctx.effect(() => () => {
     disposed = true;
-    void startup.then(() => instance?.close?.());
+    if (instance) return instance.close({ preserveInteractions: true });
+    return startup.then(() => instance?.close?.({ preserveInteractions: true }));
   }, 'antigravity-dsh-bridge.lifecycle');
 }

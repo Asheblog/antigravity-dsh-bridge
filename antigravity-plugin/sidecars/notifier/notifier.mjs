@@ -304,6 +304,7 @@ export async function createNotifierServer(options = {}) {
   const env = options.env || process.env;
   const startedAt = new Date().toISOString();
   const seenEvents = new Set();
+  const activeSends = new Map();
   const sendTimeoutMs =
     typeof options.sendTimeoutMs === 'number' && Number.isFinite(options.sendTimeoutMs) && options.sendTimeoutMs > 0
       ? options.sendTimeoutMs
@@ -323,7 +324,7 @@ export async function createNotifierServer(options = {}) {
   const logger = options.logger || defaultLogger;
   const log = (level, msg) => {
     const safeMsg = sanitizeLogValue(msg, Infinity);
-    const line = `[${new Date().toISOString()}] [dsh-code-review/notifier] ${safeMsg}`;
+    const line = `[${new Date().toISOString()}] [dsh-code-review/notifier] [${level}] ${safeMsg}`;
     try {
       const fn = logger?.[level] ?? (!options.logger ? defaultLogger[level] : logger?.info);
       if (typeof fn === 'function') {
@@ -346,6 +347,54 @@ export async function createNotifierServer(options = {}) {
     });
   };
   const sendMessageFn = options.sendMessageFn || defaultSendMessage;
+
+  async function sendEvent({ eventId, event, sessionId, conversationId, formatted, body }) {
+    const startedSendAt = Date.now();
+    try {
+      await sendMessageFn({
+        conversationId,
+        title: formatted.title,
+        content: formatted.content,
+        payload: body,
+      });
+    } catch (sendErr) {
+      const durationMs = Date.now() - startedSendAt;
+      const details = extractSendErrorDetails(sendErr, sanitizeLogValue, formatted.content);
+      log(
+        'error',
+        `sendMessage failed eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} durationMs=${durationMs} code=${details.logCode} signal=${details.signal || 'none'} killed=${details.killed} error=${JSON.stringify(details.reason)} stderr=${JSON.stringify(details.stderr)} stdout=${JSON.stringify(details.stdout)}`,
+      );
+      return {
+        ok: false,
+        code: details.responseCode,
+        error: details.error,
+        ...(details.stderr ? { stderr: details.stderr } : {}),
+        ...(details.exitCode !== null ? { exitCode: details.exitCode } : {}),
+        ...(details.signal ? { signal: details.signal } : {}),
+      };
+    }
+
+    const durationMs = Date.now() - startedSendAt;
+    log(
+      'info',
+      `sendMessage succeeded eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} durationMs=${durationMs}`,
+    );
+
+    seenEvents.add(eventId);
+    if (seenEvents.size > MAX_SEEN_EVENT_IDS) {
+      const oldest = seenEvents.values().next().value;
+      seenEvents.delete(oldest);
+    }
+
+    return {
+      ok: true,
+      delivered: true,
+      eventId,
+      conversationId,
+      sessionId,
+      event,
+    };
+  }
 
   const server = http.createServer(async (req, res) => {
     try {
@@ -431,51 +480,17 @@ export async function createNotifierServer(options = {}) {
           `incoming /dsh-event eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} contentLen=${formatted.content.length}`,
         );
 
-        const startedSendAt = Date.now();
-        try {
-          await sendMessageFn({
-            conversationId,
-            title: formatted.title,
-            content: formatted.content,
-            payload: body,
-          });
-        } catch (sendErr) {
-          const durationMs = Date.now() - startedSendAt;
-          const details = extractSendErrorDetails(sendErr, sanitizeLogValue, formatted.content);
-          log(
-            'error',
-            `sendMessage failed eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} durationMs=${durationMs} code=${details.logCode} signal=${details.signal || 'none'} killed=${details.killed} error=${JSON.stringify(details.reason)} stderr=${JSON.stringify(details.stderr)} stdout=${JSON.stringify(details.stdout)}`,
-          );
-          return sendJson(res, 500, {
-            ok: false,
-            code: details.responseCode,
-            error: details.error,
-            ...(details.stderr ? { stderr: details.stderr } : {}),
-            ...(details.exitCode !== null ? { exitCode: details.exitCode } : {}),
-            ...(details.signal ? { signal: details.signal } : {}),
-          });
+        let send = activeSends.get(eventId);
+        const duplicate = Boolean(send);
+        if (!send) {
+          send = sendEvent({ eventId, event, sessionId, conversationId, formatted, body })
+            .finally(() => activeSends.delete(eventId));
+          activeSends.set(eventId, send);
         }
-
-        const durationMs = Date.now() - startedSendAt;
-        log(
-          'info',
-          `sendMessage succeeded eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} durationMs=${durationMs}`,
-        );
-
-        seenEvents.add(eventId);
-        if (seenEvents.size > MAX_SEEN_EVENT_IDS) {
-          const oldest = seenEvents.values().next().value;
-          seenEvents.delete(oldest);
-        }
-
-        return sendJson(res, 200, {
-          ok: true,
-          delivered: true,
-          eventId,
-          conversationId,
-          sessionId,
-          event,
-        });
+        const response = await send;
+        return response.ok
+          ? sendJson(res, 200, { ...response, ...(duplicate && { duplicate: true }) })
+          : sendJson(res, 500, response);
       }
 
       return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Unknown route ${req.method} ${reqUrl.pathname}` });

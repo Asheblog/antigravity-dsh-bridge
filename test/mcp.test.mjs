@@ -691,6 +691,46 @@ test('notifier sidecar resolves agentapi, handles /dsh-event with dedup/truncati
   }
 });
 
+test('notifier shares an in-flight send between concurrent callbacks for the same event', async (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'agy-dsh-notifier-dedupe-'));
+  const { promise: bothReceived, resolve: markReceived } = Promise.withResolvers();
+  const { promise: sendFinished, resolve: finishSend } = Promise.withResolvers();
+  let receipts = 0;
+  let sends = 0;
+  const notifier = await createNotifierServer({
+    endpointPath: join(root, 'endpoint.json'),
+    logger: {
+      info(line) {
+        if (line.includes('incoming /dsh-event') && ++receipts === 2) markReceived();
+      },
+    },
+    async sendMessageFn() {
+      sends += 1;
+      await sendFinished;
+    },
+  });
+  t.after(async () => {
+    finishSend();
+    await notifier.close();
+    rmSync(root, { recursive: true, force: true });
+  });
+  const post = () => fetch(`${notifier.endpoint.url}/dsh-event`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${notifier.endpoint.token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ conversationId: 'conv-replay', sessionId: 'sess-replay', event: 'completed', eventId: 'evt-replay' }),
+    signal: AbortSignal.timeout(3000),
+  });
+  const replies = Promise.all([post(), post()]);
+  await Promise.race([bothReceived, replies]);
+  finishSend();
+  const [first, second] = await replies;
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  const confirmations = await Promise.all([first.json(), second.json()]);
+  assert.equal(sends, 1);
+  assert.equal(confirmations.filter((confirmation) => confirmation.duplicate).length, 1);
+});
+
 test('notifier logs structured events, surfaces sanitized HTTP 500 details, and redacts secrets', async () => {
   const tempRoot = mkdtempSync(join(tmpdir(), 'agy-dsh-notifier-log-'));
   const sidecarEndpoint = join(tempRoot, 'sidecar-endpoint.json');
@@ -908,7 +948,7 @@ test('notifier logs structured events, surfaces sanitized HTTP 500 details, and 
     const allLogs = [...logs.info, ...logs.warn, ...logs.error];
     assert.ok(allLogs.length >= 8);
     for (const line of allLogs) {
-      assert.match(line, /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] \[dsh-code-review\/notifier\] /);
+      assert.match(line, /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] \[dsh-code-review\/notifier\] \[(info|warn|error)\] /);
       assert.ok(!/[\r\n]/.test(line), `Log line must not contain CR/LF: ${line}`);
       assert.ok(!line.includes(bearerSecret), 'Log must never leak notifier bearer token');
       assert.ok(!line.includes(csrfSecret), 'Log must never leak ANTIGRAVITY_CSRF_TOKEN');
