@@ -1,13 +1,13 @@
 import http from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 export const name = 'antigravity-dsh-bridge';
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'sessions', 'llm'];
 
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const QUESTION_CARD_TOOLS = new Set(['ask_user', 'ask_user_question', 'question']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -267,24 +267,118 @@ function removeOwnEndpoint(endpointFile, pid, token) {
 /**
  * Create and start the authenticated loopback HTTP bridge backed by DSH Cordis services.
  * @param {object} ctx - DSH Cordis context (or mock context in unit tests).
- * @param {object} [options] - Optional port, endpointPath, settleMs, and pollSliceMs overrides.
+ * @param {object} [options] - Optional server, watcher, logging, and push delivery overrides.
  */
 export async function createBridgeServer(ctx, options = {}) {
   const token = options.token || randomBytes(32).toString('hex');
   const endpointFile = options.endpointPath || defaultEndpointPath();
   const watchersFile = options.watchersPath || join(dirname(endpointFile), 'watchers.json');
+  const logFile = options.logPath || join(dirname(endpointFile), 'bridge.log');
+  const maxLogBytes = options.maxLogBytes ?? 512 * 1024;
   const watcherTtlMs = options.watcherTtlMs ?? 24 * 60 * 60 * 1000;
   const settleMs = options.settleMs ?? 300;
   const pollSliceMs = options.pollSliceMs ?? 1000;
   const activeJobsGraceMs = options.activeJobsGraceMs ?? 15000;
+  const callbackTimeoutMs = options.callbackTimeoutMs ?? 20000;
+  const callbackRetryDelaysMs =
+    Array.isArray(options.callbackRetryDelaysMs) && options.callbackRetryDelaysMs.length > 0
+      ? options.callbackRetryDelaysMs
+      : [0, 500, 1500, 3000];
+  const pendingDeliveryBackoffMs =
+    Array.isArray(options.pendingDeliveryBackoffMs) && options.pendingDeliveryBackoffMs.length > 0
+      ? options.pendingDeliveryBackoffMs
+      : [5000, 10000, 20000, 30000, 60000];
+  const pendingDeliveryMaxAgeMs = options.pendingDeliveryMaxAgeMs ?? 15 * 60 * 1000;
   const activeWaits = new Set();
   const managedSessions = new Set();
   const pendingInteractions = new Map();
   const interactionWaiters = new Map();
   const sessionCallbacks = new Map();
   const activeWatchers = new Map();
+  const pendingDeliveryRetries = new Map();
+  const knownCallbackTokens = new Set();
   const waterfallDisposers = [];
   let disposed = false;
+
+  function rememberCallbackToken(cb) {
+    const cbToken = typeof cb?.token === 'string' ? cb.token.trim() : '';
+    if (!cbToken) return;
+    if (knownCallbackTokens.size > 500) {
+      const oldest = knownCallbackTokens.values().next().value;
+      knownCallbackTokens.delete(oldest);
+    }
+    knownCallbackTokens.add(cbToken);
+  }
+
+  function sanitizeLogMessage(message, extraTokens = []) {
+    let text = String(message ?? '').replace(/[\r\n]+/g, ' ').trim();
+    text = text.replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]');
+    const secrets = new Set();
+    if (typeof token === 'string' && token.length > 0) secrets.add(token);
+    for (const t of knownCallbackTokens) secrets.add(t);
+    for (const t of extraTokens) {
+      if (typeof t === 'string' && t.trim()) secrets.add(t.trim());
+    }
+    for (const secret of secrets) {
+      if (secret.length >= 5) {
+        text = text.replaceAll(secret, '[REDACTED]');
+      }
+    }
+    return text;
+  }
+
+  function appendBridgeLog(level, message, extraTokens = []) {
+    const normalizedLevel = level === 'error' || level === 'warn' ? level : 'info';
+    const sanitized = sanitizeLogMessage(message, extraTokens);
+    const line = `[${new Date().toISOString()}] [${normalizedLevel}] ${sanitized}\n`;
+    try {
+      mkdirSync(dirname(logFile), { recursive: true });
+      try {
+        if (Number.isFinite(maxLogBytes) && maxLogBytes > 0 && statSync(logFile).size >= maxLogBytes) {
+          const rotated = `${logFile}.1`;
+          rmSync(rotated, { force: true });
+          renameSync(logFile, rotated);
+        }
+      } catch {
+        /* log file may not exist yet or rotation failed */
+      }
+      appendFileSync(logFile, line, 'utf8');
+    } catch {
+      /* best-effort disk log must never break bridge execution */
+    }
+    try {
+      const logger = ctx.get?.('logger');
+      if (logger) {
+        const fn =
+          typeof logger[normalizedLevel] === 'function'
+            ? logger[normalizedLevel]
+            : normalizedLevel === 'error' && typeof logger.warn === 'function'
+              ? logger.warn
+              : typeof logger.info === 'function'
+                ? logger.info
+                : typeof logger.warn === 'function'
+                  ? logger.warn
+                  : null;
+        fn?.call(logger, `antigravity-dsh-bridge ${sanitized}`);
+      }
+    } catch {
+      /* ignore logger errors */
+    }
+  }
+
+  function isValidPendingPayload(payload) {
+    return (
+      Boolean(payload) &&
+      typeof payload === 'object' &&
+      !Array.isArray(payload) &&
+      typeof payload.eventId === 'string' &&
+      payload.eventId.trim().length > 0 &&
+      typeof payload.event === 'string' &&
+      payload.event.trim().length > 0 &&
+      typeof payload.sessionId === 'string' &&
+      payload.sessionId.trim().length > 0
+    );
+  }
 
   function loadPersistedWatchers() {
     const out = {};
@@ -311,13 +405,45 @@ export async function createBridgeServer(ctx, options = {}) {
             pruned = true;
             continue;
           }
-          out[sid] = {
-            sessionId: sid,
-            afterSeq: Number.isSafeInteger(entry.afterSeq) ? entry.afterSeq : -1,
-            callback: cb,
-            state: entry.state === 'awaiting_respond' ? 'awaiting_respond' : 'watching',
-            updatedAt: entry.updatedAt,
-          };
+          rememberCallbackToken(cb);
+          const state =
+            entry.state === 'awaiting_respond' || entry.state === 'pending_delivery' || entry.state === 'watching'
+              ? entry.state
+              : 'watching';
+          if (state === 'pending_delivery') {
+            if (!isValidPendingPayload(entry.pendingPayload)) {
+              pruned = true;
+              continue;
+            }
+            const firstFailedAt =
+              typeof entry.firstFailedAt === 'string' && Number.isFinite(Date.parse(entry.firstFailedAt))
+                ? entry.firstFailedAt
+                : entry.updatedAt;
+            const firstFailedMs = Date.parse(firstFailedAt);
+            if (!Number.isFinite(firstFailedMs) || now - firstFailedMs > pendingDeliveryMaxAgeMs) {
+              pruned = true;
+              continue;
+            }
+            out[sid] = {
+              sessionId: sid,
+              afterSeq: Number.isSafeInteger(entry.afterSeq) ? entry.afterSeq : -1,
+              callback: cb,
+              state: 'pending_delivery',
+              pendingPayload: entry.pendingPayload,
+              firstFailedAt,
+              retryCount: Number.isSafeInteger(entry.retryCount) && entry.retryCount >= 0 ? entry.retryCount : 0,
+              lastError: typeof entry.lastError === 'string' ? entry.lastError : null,
+              updatedAt: entry.updatedAt,
+            };
+          } else {
+            out[sid] = {
+              sessionId: sid,
+              afterSeq: Number.isSafeInteger(entry.afterSeq) ? entry.afterSeq : -1,
+              callback: cb,
+              state,
+              updatedAt: entry.updatedAt,
+            };
+          }
         } catch {
           pruned = true;
         }
@@ -332,9 +458,7 @@ export async function createBridgeServer(ctx, options = {}) {
     try {
       writeEndpointAtomic(watchersFile, { sessions: map });
     } catch (err) {
-      ctx.get?.('logger')?.warn?.(
-        `antigravity-dsh-bridge failed to save watchers.json: ${err instanceof Error ? err.message : String(err)}`,
-      );
+      appendBridgeLog('warn', `Failed to save watchers.json: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
 
@@ -344,15 +468,26 @@ export async function createBridgeServer(ctx, options = {}) {
     savePersistedWatchers(persistedWatchers);
   }
 
-  function upsertPersistedWatcher(sessionId, { afterSeq, callback, state = 'watching' }) {
+  function upsertPersistedWatcher(
+    sessionId,
+    { afterSeq, callback, state = 'watching', pendingPayload, firstFailedAt, retryCount, lastError },
+  ) {
     if (disposed || !sessionId || !callback) return;
-    persistedWatchers[sessionId] = {
+    rememberCallbackToken(callback);
+    const entry = {
       sessionId,
       afterSeq: Number.isSafeInteger(afterSeq) ? afterSeq : -1,
       callback,
       state,
       updatedAt: new Date().toISOString(),
     };
+    if (state === 'pending_delivery') {
+      if (pendingPayload !== undefined) entry.pendingPayload = pendingPayload;
+      if (firstFailedAt !== undefined) entry.firstFailedAt = firstFailedAt;
+      if (retryCount !== undefined) entry.retryCount = retryCount;
+      if (lastError !== undefined) entry.lastError = lastError;
+    }
+    persistedWatchers[sessionId] = entry;
     savePersistedWatchers(persistedWatchers);
   }
 
@@ -372,33 +507,94 @@ export async function createBridgeServer(ctx, options = {}) {
       if (typeof parsed?.url !== 'string' || typeof parsed?.token !== 'string') return null;
       const baseUrl = parsed.url.trim().replace(/\/+$/, '');
       if (!baseUrl || !parsed.token.trim()) return null;
-      return validateLoopbackCallback({
+      const refreshed = validateLoopbackCallback({
         ...callback,
         url: `${baseUrl}/dsh-event`,
         token: parsed.token.trim(),
       });
+      rememberCallbackToken(refreshed);
+      return refreshed;
     } catch {
       return null;
     }
   }
 
-  async function deliverCallback(callback, payload) {
-    if (!callback?.url || !callback?.token) return false;
-    const delays = [0, 500, 1500, 3000];
+  const FATAL_CALLBACK_STATUSES = new Set([400, 413, 422]);
+
+  function formatCallbackHttpError(status, bodyText) {
+    const parsed = parseJsonSafe(bodyText);
+    if (parsed && typeof parsed === 'object' && typeof parsed.error === 'string' && parsed.error.trim()) {
+      const parts = [parsed.error.trim()];
+      if (
+        typeof parsed.stderr === 'string' &&
+        parsed.stderr.trim() &&
+        !parsed.error.includes(parsed.stderr.trim())
+      ) {
+        parts.push(`stderr=${parsed.stderr.trim()}`);
+      }
+      if (parsed.exitCode !== undefined && parsed.exitCode !== null) parts.push(`exitCode=${parsed.exitCode}`);
+      if (parsed.signal) parts.push(`signal=${parsed.signal}`);
+      return `HTTP ${status}: ${parts.join(' | ').slice(0, 600)}`;
+    }
+    const trimmed = typeof bodyText === 'string' ? bodyText.trim() : '';
+    return `HTTP ${status}${trimmed ? `: ${trimmed.slice(0, 600)}` : ''}`;
+  }
+
+  async function deliverCallback(callback, payload, { delays = callbackRetryDelaysMs, signal } = {}) {
+    if (!callback?.url || !callback?.token) {
+      return { ok: false, callback, error: 'Missing callback url or token', fatal: true, attempts: 0 };
+    }
+    rememberCallbackToken(callback);
+    const retryDelays = Array.isArray(delays) && delays.length > 0 ? delays : [0];
     let currentCallback = callback;
-    let lastErr = null;
-    for (let attempt = 0; attempt < delays.length; attempt += 1) {
-      if (disposed) return false;
-      if (delays[attempt] > 0) {
+    let lastErrMsg = 'Callback delivery failed';
+    let fatal = false;
+    let attempts = 0;
+
+    for (let attempt = 0; attempt < retryDelays.length; attempt += 1) {
+      if (disposed || signal?.aborted) {
+        return {
+          ok: false,
+          callback: currentCallback,
+          error: signal?.reason ? (signal.reason instanceof Error ? signal.reason.message : String(signal.reason)) : 'Aborted',
+          fatal: false,
+          attempts,
+        };
+      }
+      const waitMs = retryDelays[attempt];
+      if (waitMs > 0) {
         try {
-          await delay(delays[attempt]);
-        } catch {
-          return false;
+          await delay(waitMs, signal);
+        } catch (err) {
+          return {
+            ok: false,
+            callback: currentCallback,
+            error: err instanceof Error ? err.message : String(err),
+            fatal: false,
+            attempts,
+          };
         }
       }
+      if (disposed || signal?.aborted) {
+        return {
+          ok: false,
+          callback: currentCallback,
+          error: signal?.reason ? (signal.reason instanceof Error ? signal.reason.message : String(signal.reason)) : 'Aborted',
+          fatal: false,
+          attempts,
+        };
+      }
+
+      attempts += 1;
       const reqAc = new AbortController();
-      const timer = setTimeout(() => reqAc.abort(new Error('Callback request timed out')), 10000);
+      const timer = setTimeout(
+        () => reqAc.abort(new Error(`Callback request timed out after ${callbackTimeoutMs}ms`)),
+        callbackTimeoutMs,
+      );
       timer.unref?.();
+      const onCallerAbort = () => reqAc.abort(signal?.reason || new Error('Callback delivery aborted'));
+      signal?.addEventListener('abort', onCallerAbort, { once: true });
+
       try {
         const res = await fetch(currentCallback.url, {
           method: 'POST',
@@ -410,6 +606,12 @@ export async function createBridgeServer(ctx, options = {}) {
           signal: reqAc.signal,
         });
         if (res.ok) {
+          void res.body?.cancel?.().catch(() => {});
+          appendBridgeLog(
+            'info',
+            `Callback delivered sessionId=${payload?.sessionId ?? 'unknown'} event=${payload?.event ?? 'unknown'} eventId=${payload?.eventId ?? 'unknown'} attempt=${attempt + 1}/${retryDelays.length} url=${currentCallback.url}`,
+            [callback?.token, currentCallback?.token],
+          );
           if (currentCallback !== callback && payload?.sessionId && !disposed) {
             sessionCallbacks.set(payload.sessionId, currentCallback);
             if (payload.sessionId in persistedWatchers) {
@@ -418,28 +620,256 @@ export async function createBridgeServer(ctx, options = {}) {
               savePersistedWatchers(persistedWatchers);
             }
           }
-          return true;
+          return { ok: true, callback: currentCallback, attempts };
         }
+
         const bodyText = await res.text().catch(() => '');
-        lastErr = new Error(`HTTP ${res.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`);
-        if (res.status === 401) {
-          const refreshed = refreshCallbackFromSidecarFile(currentCallback);
-          if (refreshed) currentCallback = refreshed;
-          continue;
+        lastErrMsg = formatCallbackHttpError(res.status, bodyText);
+        appendBridgeLog(
+          'warn',
+          `Callback attempt failed sessionId=${payload?.sessionId ?? 'unknown'} event=${payload?.event ?? 'unknown'} eventId=${payload?.eventId ?? 'unknown'} attempt=${attempt + 1}/${retryDelays.length} url=${currentCallback.url} error=${lastErrMsg}`,
+          [callback?.token, currentCallback?.token],
+        );
+        if (FATAL_CALLBACK_STATUSES.has(res.status)) {
+          fatal = true;
+          break;
         }
-        if (res.status >= 400 && res.status < 500) break;
-      } catch (err) {
-        lastErr = err;
         const refreshed = refreshCallbackFromSidecarFile(currentCallback);
-        if (refreshed) currentCallback = refreshed;
+        if (refreshed && (refreshed.url !== currentCallback.url || refreshed.token !== currentCallback.token)) {
+          currentCallback = refreshed;
+        }
+      } catch (err) {
+        lastErrMsg = err instanceof Error ? err.message : String(err);
+        appendBridgeLog(
+          'warn',
+          `Callback attempt failed sessionId=${payload?.sessionId ?? 'unknown'} event=${payload?.event ?? 'unknown'} eventId=${payload?.eventId ?? 'unknown'} attempt=${attempt + 1}/${retryDelays.length} url=${currentCallback.url} error=${lastErrMsg}`,
+          [callback?.token, currentCallback?.token],
+        );
+        if (disposed || signal?.aborted) {
+          return { ok: false, callback: currentCallback, error: lastErrMsg, fatal: false, attempts };
+        }
+        const refreshed = refreshCallbackFromSidecarFile(currentCallback);
+        if (refreshed && (refreshed.url !== currentCallback.url || refreshed.token !== currentCallback.token)) {
+          currentCallback = refreshed;
+        }
       } finally {
         clearTimeout(timer);
+        signal?.removeEventListener('abort', onCallerAbort);
       }
     }
-    ctx.get?.('logger')?.warn?.(
-      `antigravity-dsh-bridge failed to deliver push callback for ${payload?.sessionId ?? 'unknown'}: ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
-    );
-    return false;
+
+    return { ok: false, callback: currentCallback, error: lastErrMsg, fatal, attempts };
+  }
+
+  function cancelPendingDelivery(sessionId, reason = 'cancelled') {
+    if (!sessionId) return;
+    const existing = pendingDeliveryRetries.get(sessionId);
+    if (existing) {
+      pendingDeliveryRetries.delete(sessionId);
+      existing.ac.abort(new Error(reason));
+      appendBridgeLog('info', `Cancelled pending_delivery sessionId=${sessionId} reason=${reason}`);
+    }
+  }
+
+  function schedulePendingDelivery(sessionId, { immediate = false } = {}) {
+    if (disposed || !sessionId) return;
+    cancelPendingDelivery(sessionId, 'Rescheduled');
+    const retryAc = new AbortController();
+    let sleepWake = null;
+    let pendingNudge = false;
+    let inAttempt = false;
+    let shouldSleepBeforeAttempt = !immediate;
+    let awaitingSleep = shouldSleepBeforeAttempt;
+
+    const nudge = () => {
+      if (disposed || retryAc.signal.aborted) return;
+      if (sleepWake) {
+        sleepWake();
+      } else if (inAttempt || awaitingSleep) {
+        pendingNudge = true;
+      }
+    };
+
+    const entry = { ac: retryAc, nudge };
+    pendingDeliveryRetries.set(sessionId, entry);
+
+    async function sleepInterruptible(ms) {
+      awaitingSleep = false;
+      if (ms <= 0) return;
+      if (retryAc.signal.aborted) {
+        throw retryAc.signal.reason || new Error('Aborted');
+      }
+      if (pendingNudge) {
+        pendingNudge = false;
+        return;
+      }
+      let timer = null;
+      let onAbort = null;
+      let wakeEarly = null;
+      try {
+        await new Promise((resolveSleep, rejectSleep) => {
+          let settled = false;
+          onAbort = () => {
+            if (settled) return;
+            settled = true;
+            rejectSleep(retryAc.signal.reason || new Error('Aborted'));
+          };
+          wakeEarly = () => {
+            if (settled) return;
+            settled = true;
+            sleepWake = null;
+            resolveSleep();
+          };
+          sleepWake = wakeEarly;
+          timer = setTimeout(wakeEarly, ms);
+          timer.unref?.();
+          retryAc.signal.addEventListener('abort', onAbort, { once: true });
+        });
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+        if (onAbort) retryAc.signal.removeEventListener('abort', onAbort);
+        if (sleepWake === wakeEarly) sleepWake = null;
+      }
+    }
+
+    appendBridgeLog('info', `Scheduled pending_delivery sessionId=${sessionId} immediate=${immediate}`);
+
+    void (async () => {
+      try {
+        while (!disposed && !retryAc.signal.aborted) {
+          const record = persistedWatchers[sessionId];
+          if (!record || record.state !== 'pending_delivery' || !record.pendingPayload) {
+            break;
+          }
+
+          const firstFailedIso = record.firstFailedAt || record.updatedAt;
+          const firstFailedMs = Date.parse(firstFailedIso);
+          const elapsedMs = Number.isFinite(firstFailedMs) ? Date.now() - firstFailedMs : pendingDeliveryMaxAgeMs;
+          const remainingTtlMs = pendingDeliveryMaxAgeMs - elapsedMs;
+          if (remainingTtlMs <= 0) {
+            appendBridgeLog(
+              'warn',
+              `Expired pending_delivery dropped sessionId=${sessionId} event=${record.pendingPayload.event} eventId=${record.pendingPayload.eventId} ageMs=${elapsedMs}`,
+              [record.callback?.token],
+            );
+            removePersistedWatcher(sessionId);
+            break;
+          }
+
+          if (shouldSleepBeforeAttempt) {
+            awaitingSleep = true;
+            if (pendingNudge) {
+              pendingNudge = false;
+              awaitingSleep = false;
+            } else {
+              const retryCount = Number.isSafeInteger(record.retryCount) ? record.retryCount : 1;
+              const backoffIdx = Math.max(0, Math.min(pendingDeliveryBackoffMs.length - 1, retryCount - 1));
+              const sleepMs = Math.min(pendingDeliveryBackoffMs[backoffIdx], remainingTtlMs);
+              if (sleepMs > 0) {
+                await sleepInterruptible(sleepMs);
+              } else {
+                awaitingSleep = false;
+              }
+            }
+            shouldSleepBeforeAttempt = false;
+            continue;
+          }
+          shouldSleepBeforeAttempt = true;
+
+          const refreshed = refreshCallbackFromSidecarFile(record.callback);
+          const attemptCb = refreshed || record.callback;
+          rememberCallbackToken(attemptCb);
+
+          inAttempt = true;
+          let delivery;
+          try {
+            delivery = await deliverCallback(attemptCb, record.pendingPayload, {
+              delays: [0],
+              signal: retryAc.signal,
+            });
+          } finally {
+            inAttempt = false;
+          }
+
+          if (disposed || retryAc.signal.aborted) break;
+          const latestRecord = persistedWatchers[sessionId];
+          if (!latestRecord || latestRecord.state !== 'pending_delivery') break;
+
+          if (delivery.ok) {
+            sessionCallbacks.set(sessionId, delivery.callback);
+            appendBridgeLog(
+              'info',
+              `Recovered pending_delivery sessionId=${sessionId} event=${latestRecord.pendingPayload.event} eventId=${latestRecord.pendingPayload.eventId} retryCount=${latestRecord.retryCount ?? 0} url=${delivery.callback.url}`,
+              [latestRecord.callback?.token, delivery.callback?.token],
+            );
+            if (latestRecord.pendingPayload.event === 'input_required') {
+              upsertPersistedWatcher(sessionId, {
+                afterSeq: latestRecord.afterSeq,
+                callback: delivery.callback,
+                state: 'awaiting_respond',
+              });
+            } else {
+              removePersistedWatcher(sessionId);
+            }
+            break;
+          }
+
+          if (delivery.fatal) {
+            appendBridgeLog(
+              'error',
+              `Fatal pending_delivery failure; dropping sessionId=${sessionId} event=${latestRecord.pendingPayload.event} eventId=${latestRecord.pendingPayload.eventId} error=${delivery.error}`,
+              [latestRecord.callback?.token, delivery.callback?.token],
+            );
+            removePersistedWatcher(sessionId);
+            break;
+          }
+
+          const nextRetryCount = (Number.isSafeInteger(latestRecord.retryCount) ? latestRecord.retryCount : 0) + 1;
+          sessionCallbacks.set(sessionId, delivery.callback);
+          upsertPersistedWatcher(sessionId, {
+            afterSeq: latestRecord.afterSeq,
+            callback: delivery.callback,
+            state: 'pending_delivery',
+            pendingPayload: latestRecord.pendingPayload,
+            firstFailedAt: firstFailedIso,
+            retryCount: nextRetryCount,
+            lastError: delivery.error,
+          });
+          const nextBackoffIdx = Math.max(0, Math.min(pendingDeliveryBackoffMs.length - 1, nextRetryCount - 1));
+          const nextElapsedMs = Number.isFinite(firstFailedMs) ? Date.now() - firstFailedMs : pendingDeliveryMaxAgeMs;
+          const nextRemainingTtlMs = Math.max(0, pendingDeliveryMaxAgeMs - nextElapsedMs);
+          const nextSleepMs = Math.min(pendingDeliveryBackoffMs[nextBackoffIdx], nextRemainingTtlMs);
+          appendBridgeLog(
+            'warn',
+            `pending_delivery retry failed; nextSleepMs=${nextSleepMs} sessionId=${sessionId} event=${latestRecord.pendingPayload.event} eventId=${latestRecord.pendingPayload.eventId} retryCount=${nextRetryCount} error=${delivery.error}`,
+            [latestRecord.callback?.token, delivery.callback?.token],
+          );
+          awaitingSleep = true;
+        }
+      } catch (err) {
+        if (!retryAc.signal.aborted && !disposed) {
+          appendBridgeLog(
+            'warn',
+            `pending_delivery loop error sessionId=${sessionId} error=${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      } finally {
+        if (pendingDeliveryRetries.get(sessionId) === entry) {
+          pendingDeliveryRetries.delete(sessionId);
+        }
+      }
+    })();
+  }
+
+  function nudgePendingDeliveries() {
+    if (disposed) return;
+    for (const entry of pendingDeliveryRetries.values()) {
+      try {
+        entry.nudge();
+      } catch {
+        /* ignore nudge errors */
+      }
+    }
   }
 
   async function waitForProgressingSubagents(agent, remainingMs, signal, sessionId) {
@@ -650,6 +1080,11 @@ export async function createBridgeServer(ctx, options = {}) {
   }
 
   async function handleHealth(_req, res) {
+    let pendingDeliveries = 0;
+    for (const entry of Object.values(persistedWatchers)) {
+      if (entry?.state === 'pending_delivery') pendingDeliveries += 1;
+    }
+    nudgePendingDeliveries();
     return sendJson(res, 200, {
       ok: true,
       pid: process.pid,
@@ -660,6 +1095,7 @@ export async function createBridgeServer(ctx, options = {}) {
       hasPermissionPresets: Boolean(ctx.get?.('permissionPresets')),
       supportsPushCallback: true,
       activeWatchers: activeWatchers.size,
+      pendingDeliveries,
     });
   }
 
@@ -1210,7 +1646,14 @@ export async function createBridgeServer(ctx, options = {}) {
     if (existing) {
       existing.abort(new Error('Replaced by newer watcher'));
     }
+    cancelPendingDelivery(sessionId, 'Replaced by newer watcher');
+    rememberCallbackToken(callback);
     upsertPersistedWatcher(sessionId, { afterSeq, callback, state: 'watching' });
+    appendBridgeLog(
+      'info',
+      `Watcher started sessionId=${sessionId} afterSeq=${afterSeq} url=${callback.url}`,
+      [callback.token],
+    );
     const watcherAc = new AbortController();
     activeWatchers.set(sessionId, watcherAc);
 
@@ -1226,30 +1669,77 @@ export async function createBridgeServer(ctx, options = {}) {
           if (!result || disposed || watcherAc.signal.aborted) break;
           if (result.status === 'running') continue;
           if (result.status === 'completed' || result.status === 'input_required') {
-            await deliverCallback(callback, {
+            const activeCb = sessionCallbacks.get(sessionId) || callback;
+            const payload = {
               eventId: randomUUID(),
               event: result.status,
-              conversationId: callback.conversationId,
-              repoPath: callback.repoPath ?? null,
+              sessionId,
+              conversationId: activeCb.conversationId,
+              repoPath: activeCb.repoPath ?? null,
               afterSeq,
               ...result,
+            };
+            const delivery = await deliverCallback(activeCb, payload, {
+              delays: callbackRetryDelaysMs,
+              signal: watcherAc.signal,
             });
-            if (result.status === 'completed') {
-              removePersistedWatcher(sessionId);
-            } else if (!disposed) {
+            if (disposed || watcherAc.signal.aborted) break;
+
+            if (delivery.ok) {
+              sessionCallbacks.set(sessionId, delivery.callback);
+              if (result.status === 'completed') {
+                removePersistedWatcher(sessionId);
+              } else {
+                upsertPersistedWatcher(sessionId, {
+                  afterSeq: Number.isSafeInteger(result.cursor) ? result.cursor : afterSeq,
+                  callback: delivery.callback,
+                  state: 'awaiting_respond',
+                });
+              }
+            } else if (delivery.fatal) {
+              appendBridgeLog(
+                'error',
+                `Callback fatal failure; skipping pending_delivery sessionId=${sessionId} event=${payload.event} eventId=${payload.eventId} error=${delivery.error}`,
+                [activeCb?.token, delivery.callback?.token],
+              );
+              if (result.status === 'completed') {
+                removePersistedWatcher(sessionId);
+              } else {
+                upsertPersistedWatcher(sessionId, {
+                  afterSeq: Number.isSafeInteger(result.cursor) ? result.cursor : afterSeq,
+                  callback: delivery.callback,
+                  state: 'awaiting_respond',
+                });
+              }
+            } else {
+              const nextAfterSeq =
+                result.status === 'input_required' && Number.isSafeInteger(result.cursor) ? result.cursor : afterSeq;
+              sessionCallbacks.set(sessionId, delivery.callback);
               upsertPersistedWatcher(sessionId, {
-                afterSeq: Number.isSafeInteger(result.cursor) ? result.cursor : afterSeq,
-                callback: sessionCallbacks.get(sessionId) || callback,
-                state: 'awaiting_respond',
+                afterSeq: nextAfterSeq,
+                callback: delivery.callback,
+                state: 'pending_delivery',
+                pendingPayload: payload,
+                firstFailedAt: new Date().toISOString(),
+                retryCount: 1,
+                lastError: delivery.error,
               });
+              appendBridgeLog(
+                'warn',
+                `Initial callback delivery failed; queued pending_delivery sessionId=${sessionId} event=${payload.event} eventId=${payload.eventId} error=${delivery.error}`,
+                [activeCb?.token, delivery.callback?.token],
+              );
+              schedulePendingDelivery(sessionId);
             }
             break;
           }
         }
       } catch (err) {
         if (!watcherAc.signal.aborted && !disposed) {
-          ctx.get?.('logger')?.warn?.(
-            `antigravity-dsh-bridge push watcher error for ${sessionId}: ${err instanceof Error ? err.message : String(err)}`,
+          appendBridgeLog(
+            'warn',
+            `Push watcher error sessionId=${sessionId} error=${err instanceof Error ? err.message : String(err)}`,
+            [callback?.token],
           );
           if (err?.code === 'session/not-found' || err?.code === 'SESSION_NOT_FOUND') {
             removePersistedWatcher(sessionId);
@@ -1328,13 +1818,25 @@ export async function createBridgeServer(ctx, options = {}) {
     });
   }
 
+  function onReviewRespondAccepted(sessionId, { afterSeq, callback }) {
+    cancelPendingDelivery(sessionId, 'Review responded');
+    if (callback) {
+      startPushWatcher(sessionId, { afterSeq, callback });
+    } else if (persistedWatchers[sessionId]?.state === 'pending_delivery') {
+      removePersistedWatcher(sessionId);
+    }
+  }
+
   async function handleReviewRespond(req, res) {
     const body = await readJsonBody(req);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
     if (!sessionId) return sendJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'sessionId is required' });
     const validatedCallback = validateLoopbackCallback(body.callback);
     const effectiveCallback = validatedCallback || sessionCallbacks.get(sessionId) || null;
-    if (effectiveCallback) sessionCallbacks.set(sessionId, effectiveCallback);
+    if (effectiveCallback) {
+      rememberCallbackToken(effectiveCallback);
+      sessionCallbacks.set(sessionId, effectiveCallback);
+    }
 
     const requestedId = typeof body.interactionId === 'string' && body.interactionId.trim() ? body.interactionId.trim() : null;
     const replyText = typeof body.replyText === 'string' && body.replyText.trim() ? body.replyText.trim() : '';
@@ -1385,7 +1887,7 @@ export async function createBridgeServer(ctx, options = {}) {
         pendingInteractions.delete(target.interactionId);
         target.cleanup();
         target.resolve({ answers });
-        if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
+        onReviewRespondAccepted(sessionId, { afterSeq, callback: effectiveCallback });
         return sendJson(res, 200, {
           ok: true,
           resolved: 'question',
@@ -1417,7 +1919,7 @@ export async function createBridgeServer(ctx, options = {}) {
         pendingInteractions.delete(target.interactionId);
         target.cleanup();
         target.resolve(outcome);
-        if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
+        onReviewRespondAccepted(sessionId, { afterSeq, callback: effectiveCallback });
         return sendJson(res, 200, {
           ok: true,
           resolved: 'approval',
@@ -1445,7 +1947,7 @@ export async function createBridgeServer(ctx, options = {}) {
               ? 'cancelled'
               : 'allowed-once';
           gw.settleRemoteEvent(pending, { kind: 'result', value: outcome });
-          if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
+          onReviewRespondAccepted(sessionId, { afterSeq, callback: effectiveCallback });
           return sendJson(res, 200, {
             ok: true,
             resolved: 'approval',
@@ -1460,7 +1962,7 @@ export async function createBridgeServer(ctx, options = {}) {
         if (ev === 'user-questions/request') {
           const answers = Array.isArray(body.answers) ? body.answers : [{ id: 'q1', selected: [], custom: replyText }];
           gw.settleRemoteEvent(pending, { kind: 'result', value: { answers } });
-          if (effectiveCallback) startPushWatcher(sessionId, { afterSeq, callback: effectiveCallback });
+          onReviewRespondAccepted(sessionId, { afterSeq, callback: effectiveCallback });
           return sendJson(res, 200, {
             ok: true,
             resolved: 'question',
@@ -1529,7 +2031,7 @@ export async function createBridgeServer(ctx, options = {}) {
       return sendJson(res, 500, { ok: false, code: 'NO_DELIVERY_METHOD', error: 'Agent cannot receive followup' });
     }
 
-    if (effectiveCallback) startPushWatcher(sessionId, { afterSeq: msgAfterSeq, callback: effectiveCallback });
+    onReviewRespondAccepted(sessionId, { afterSeq: msgAfterSeq, callback: effectiveCallback });
     return sendJson(res, 200, {
       ok: true,
       resolved: 'followup',
@@ -1550,6 +2052,7 @@ export async function createBridgeServer(ctx, options = {}) {
       existingWatcher.abort(new Error('Review cancelled'));
       activeWatchers.delete(sessionId);
     }
+    cancelPendingDelivery(sessionId, 'Review cancelled');
     sessionCallbacks.delete(sessionId);
     removePersistedWatcher(sessionId);
 
@@ -1618,14 +2121,34 @@ export async function createBridgeServer(ctx, options = {}) {
     version: VERSION,
   };
   writeEndpointAtomic(endpointFile, endpoint);
+  appendBridgeLog('info', `Bridge started url=${endpoint.url} version=${VERSION} pid=${process.pid}`);
 
   function resumePersistedWatchers() {
     for (const entry of Object.values(persistedWatchers)) {
       if (!entry?.sessionId || !entry?.callback) continue;
+      rememberCallbackToken(entry.callback);
       managedSessions.add(entry.sessionId);
       sessionCallbacks.set(entry.sessionId, entry.callback);
       if (entry.state === 'watching') {
+        appendBridgeLog(
+          'info',
+          `Resuming watcher sessionId=${entry.sessionId} state=watching afterSeq=${entry.afterSeq} url=${entry.callback.url}`,
+          [entry.callback.token],
+        );
         startPushWatcher(entry.sessionId, { afterSeq: entry.afterSeq, callback: entry.callback });
+      } else if (entry.state === 'pending_delivery') {
+        appendBridgeLog(
+          'info',
+          `Resuming watcher sessionId=${entry.sessionId} state=pending_delivery event=${entry.pendingPayload?.event} eventId=${entry.pendingPayload?.eventId} retryCount=${entry.retryCount ?? 0}`,
+          [entry.callback.token],
+        );
+        schedulePendingDelivery(entry.sessionId, { immediate: true });
+      } else if (entry.state === 'awaiting_respond') {
+        appendBridgeLog(
+          'info',
+          `Resuming watcher sessionId=${entry.sessionId} state=awaiting_respond afterSeq=${entry.afterSeq}`,
+          [entry.callback.token],
+        );
       }
     }
   }
@@ -1638,6 +2161,10 @@ export async function createBridgeServer(ctx, options = {}) {
       watcherAc.abort(new Error('Bridge shutting down'));
     }
     activeWatchers.clear();
+    for (const entry of pendingDeliveryRetries.values()) {
+      entry.ac.abort(new Error('Bridge shutting down'));
+    }
+    pendingDeliveryRetries.clear();
     sessionCallbacks.clear();
     for (const disposeFn of waterfallDisposers) {
       try {
@@ -1662,7 +2189,7 @@ export async function createBridgeServer(ctx, options = {}) {
     });
   }
 
-  return { server, endpoint, endpointFile, close };
+  return { server, endpoint, endpointFile, logFile, close };
 }
 
 export function apply(ctx) {

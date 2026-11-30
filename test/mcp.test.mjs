@@ -294,6 +294,7 @@ test('MCP server supports MCP App resources/settings, strict per_task session is
 
   try {
     const initRes = await mcp.call('initialize', { protocolVersion: '2025-03-26' });
+    assert.equal(initRes.result.serverInfo.version, '0.5.3');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.tools);
 
@@ -533,6 +534,7 @@ test('notifier sidecar resolves agentapi, handles /dsh-event with dedup/truncati
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json();
     assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.version, '0.5.3');
     assert.equal(healthJson.hasLsAddress, true);
     assert.equal(healthJson.hasCsrfToken, true);
 
@@ -685,6 +687,278 @@ test('notifier sidecar resolves agentapi, handles /dsh-event with dedup/truncati
     await mcp.close();
     await notifier.close();
     await bridge.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('notifier logs structured events, surfaces sanitized HTTP 500 details, and redacts secrets', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'agy-dsh-notifier-log-'));
+  const sidecarEndpoint = join(tempRoot, 'sidecar-endpoint.json');
+  const bearerSecret = 'notifier-secret-token-xyz-12345';
+  const csrfSecret = 'csrf-secret-value-999-abcde';
+  const suppliedBadSecret = 'supplied-bad-token-777';
+  const otherBearerSecret = 'other-bearer-token-888';
+  const logs = { info: [], warn: [], error: [] };
+  const logger = {
+    info: (line) => logs.info.push(line),
+    warn: (line) => logs.warn.push(line),
+    error: (line) => logs.error.push(line),
+  };
+
+  let failNextSend = false;
+  let nextSendError = null;
+  const notifier = await createNotifierServer({
+    token: bearerSecret,
+    endpointPath: sidecarEndpoint,
+    sendTimeoutMs: 5000,
+    logger,
+    env: {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:45678',
+      ANTIGRAVITY_CSRF_TOKEN: csrfSecret,
+      ANTIGRAVITY_AGENTAPI_EXE: 'C:\\App\\language_server.exe',
+    },
+    sendMessageFn: async (msg) => {
+      if (failNextSend) {
+        failNextSend = false;
+        throw nextSendError(msg);
+      }
+      return { stdout: 'ok', stderr: '' };
+    },
+  });
+
+  try {
+    // 1. Unauthorized (401) logs warn with method and path, never supplied token
+    const unauthRes = await fetch(`${notifier.endpoint.url}/health`, {
+      headers: { Authorization: `Bearer ${suppliedBadSecret}` },
+    });
+    assert.equal(unauthRes.status, 401);
+    assert.ok(logs.warn.some((l) => l.includes('unauthorized') && l.includes('method=GET') && l.includes('path=/health')));
+
+    // 2. Invalid /dsh-event (400): malformed JSON and missing required fields
+    const badJsonRes = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearerSecret}`, 'Content-Type': 'application/json' },
+      body: '{not-valid-json',
+    });
+    assert.equal(badJsonRes.status, 400);
+    assert.ok(logs.warn.some((l) => l.includes('invalid /dsh-event') && l.includes('Invalid JSON body')));
+
+    const missingFieldsRes = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearerSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ eventId: 'evt-bad', sessionId: 'sess-1' }),
+    });
+    assert.equal(missingFieldsRes.status, 400);
+    assert.ok(
+      logs.warn.some((l) => l.includes('invalid /dsh-event') && l.includes('conversationId, sessionId, and event are required')),
+    );
+
+    // 3. Receipt + sendMessageFn success (durationMs) + duplicate skip
+    const okRes = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearerSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        eventId: 'evt-ok-1',
+        event: 'completed',
+        sessionId: 'sess-log-1',
+        conversationId: 'conv-log-1',
+        finalText: 'Everything passed',
+      }),
+    });
+    assert.equal(okRes.status, 200);
+    assert.ok(
+      logs.info.some(
+        (l) =>
+          l.includes('incoming /dsh-event') &&
+          l.includes('eventId=evt-ok-1') &&
+          l.includes('event=completed') &&
+          l.includes('sessionId=sess-log-1') &&
+          l.includes('conversationId=conv-log-1') &&
+          /contentLen=\d+/.test(l),
+      ),
+    );
+    assert.ok(
+      logs.info.some(
+        (l) =>
+          l.includes('sendMessage succeeded') &&
+          l.includes('eventId=evt-ok-1') &&
+          l.includes('event=completed') &&
+          l.includes('sessionId=sess-log-1') &&
+          l.includes('conversationId=conv-log-1') &&
+          /durationMs=\d+/.test(l),
+      ),
+    );
+
+    const dupRes = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearerSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        eventId: 'evt-ok-1',
+        event: 'completed',
+        sessionId: 'sess-log-1',
+        conversationId: 'conv-log-1',
+      }),
+    });
+    assert.equal(dupRes.status, 200);
+    assert.equal((await dupRes.json()).duplicate, true);
+    assert.ok(
+      logs.info.some(
+        (l) =>
+          l.includes('duplicate /dsh-event skipped') &&
+          l.includes('eventId=evt-ok-1') &&
+          l.includes('event=completed') &&
+          l.includes('sessionId=sess-log-1') &&
+          l.includes('conversationId=conv-log-1'),
+      ),
+    );
+
+    // 4. sendMessageFn failure surfaces sanitized HTTP 500 details, logs stderr/code/signal/killed/stdout/durationMs,
+    //    omits huge content CLI args, and does NOT leak secrets or mark eventId as seen
+    failNextSend = true;
+    const cliContentMarker = 'SECRET_CLI_CONTENT_MARKER_SHOULD_NOT_APPEAR_' + 'Z'.repeat(120);
+    const longStderrTail = 'E'.repeat(500);
+    const rawStderr = `dial tcp 127.0.0.1:45678: connection refused\r\nAuthorization: Bearer ${otherBearerSecret}\ntoken=${bearerSecret} csrf=${csrfSecret} ${longStderrTail}`;
+    nextSendError = (msg) => {
+      const cmd = `C:\\App\\language_server.exe agentapi send-message --title ${msg.title} ${msg.conversationId} ${msg.content}`;
+      return Object.assign(new Error(`Command failed: ${cmd}\n${rawStderr}`), {
+        cmd,
+        code: 2,
+        signal: 'SIGTERM',
+        killed: true,
+        stderr: rawStderr,
+        stdout: `partial stdout\ncurl -H "Authorization: Bearer ${otherBearerSecret}" csrf=${csrfSecret}`,
+      });
+    };
+
+    const failRes = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearerSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        eventId: 'evt-fail-1',
+        event: 'completed',
+        sessionId: 'sess-log-1',
+        conversationId: 'conv-log-1',
+        finalText: cliContentMarker,
+      }),
+    });
+    assert.equal(failRes.status, 500);
+    const failText = await failRes.text();
+    const failJson = JSON.parse(failText);
+    assert.equal(failJson.ok, false);
+    assert.equal(failJson.exitCode, 2);
+    assert.equal(failJson.signal, 'SIGTERM');
+    assert.ok(typeof failJson.stderr === 'string' && failJson.stderr.length <= 400);
+    assert.match(failJson.stderr, /dial tcp 127\.0\.0\.1:45678: connection refused/);
+    assert.match(failJson.stderr, /Bearer \[REDACTED\]/);
+    assert.match(failJson.error, /dial tcp 127\.0\.0\.1:45678: connection refused/);
+    assert.ok(!failText.includes(bearerSecret));
+    assert.ok(!failText.includes(csrfSecret));
+    assert.ok(!failText.includes(otherBearerSecret));
+    assert.ok(!failText.includes('SECRET_CLI_CONTENT_MARKER_SHOULD_NOT_APPEAR_'));
+
+    const failLogLine = logs.error.find((l) => l.includes('sendMessage failed') && l.includes('eventId=evt-fail-1'));
+    assert.ok(failLogLine, 'error log must include sendMessage failed for evt-fail-1');
+    assert.match(failLogLine, /event=completed/);
+    assert.match(failLogLine, /sessionId=sess-log-1/);
+    assert.match(failLogLine, /conversationId=conv-log-1/);
+    assert.match(failLogLine, /durationMs=\d+/);
+    assert.match(failLogLine, /code=2/);
+    assert.match(failLogLine, /signal=SIGTERM/);
+    assert.match(failLogLine, /killed=true/);
+    assert.match(failLogLine, /error=/);
+    assert.match(failLogLine, /stderr=/);
+    assert.match(failLogLine, /stdout=/);
+    assert.match(failLogLine, /partial stdout/);
+
+    // Failed eventId must NOT be deduplicated on retry
+    const retryRes = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearerSecret}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        eventId: 'evt-fail-1',
+        event: 'completed',
+        sessionId: 'sess-log-1',
+        conversationId: 'conv-log-1',
+        finalText: 'Retry succeeds',
+      }),
+    });
+    assert.equal(retryRes.status, 200);
+    const retryJson = await retryRes.json();
+    assert.equal(retryJson.delivered, true);
+    assert.equal(retryJson.duplicate, undefined);
+
+    // 5. Unexpected handler error in outer catch block logs error with statusCode, code, concise error
+    const tooLargeRes = await fetch(`${notifier.endpoint.url}/dsh-event`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${bearerSecret}`, 'Content-Type': 'application/json' },
+      body: 'x'.repeat(2 * 1024 * 1024 + 32),
+    });
+    assert.equal(tooLargeRes.status, 413);
+    assert.ok(
+      logs.error.some(
+        (l) =>
+          l.includes('request handler error') &&
+          l.includes('statusCode=413') &&
+          l.includes('code=INTERNAL_ERROR') &&
+          l.includes('Request body too large'),
+      ),
+    );
+
+    // 6. All log lines are properly formatted, single-line, and leak zero secrets or CLI content args
+    const allLogs = [...logs.info, ...logs.warn, ...logs.error];
+    assert.ok(allLogs.length >= 8);
+    for (const line of allLogs) {
+      assert.match(line, /^\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z\] \[dsh-code-review\/notifier\] /);
+      assert.ok(!/[\r\n]/.test(line), `Log line must not contain CR/LF: ${line}`);
+      assert.ok(!line.includes(bearerSecret), 'Log must never leak notifier bearer token');
+      assert.ok(!line.includes(csrfSecret), 'Log must never leak ANTIGRAVITY_CSRF_TOKEN');
+      assert.ok(!line.includes(suppliedBadSecret), 'Log must never leak supplied bearer token');
+      assert.ok(!line.includes(otherBearerSecret), 'Log must never leak arbitrary Bearer tokens');
+      assert.ok(!line.includes('SECRET_CLI_CONTENT_MARKER_SHOULD_NOT_APPEAR_'), 'Log must not dump content CLI arg');
+    }
+
+    // 7. Default sendMessage ENOENT surfaces actionable 500 error and logs code=ENOENT
+    const missingEndpoint = join(tempRoot, 'missing-sidecar-endpoint.json');
+    const missingLogs = { info: [], warn: [], error: [] };
+    const defaultFailNotifier = await createNotifierServer({
+      endpointPath: missingEndpoint,
+      sendTimeoutMs: 250,
+      logger: {
+        info: (l) => missingLogs.info.push(l),
+        warn: (l) => missingLogs.warn.push(l),
+        error: (l) => missingLogs.error.push(l),
+      },
+      env: {
+        ANTIGRAVITY_AGENTAPI_EXE: join(tempRoot, 'nonexistent-agentapi.exe'),
+      },
+    });
+    try {
+      const enoentRes = await fetch(`${defaultFailNotifier.endpoint.url}/dsh-event`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${defaultFailNotifier.endpoint.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          eventId: 'evt-enoent',
+          event: 'completed',
+          sessionId: 'sess-enoent',
+          conversationId: 'conv-enoent',
+          finalText: 'ENOENT_CONTENT_MARKER_' + 'Q'.repeat(100),
+        }),
+      });
+      assert.equal(enoentRes.status, 500);
+      const enoentJson = await enoentRes.json();
+      assert.equal(enoentJson.ok, false);
+      assert.equal(enoentJson.code, 'ENOENT');
+      assert.match(enoentJson.error, /ENOENT/);
+      assert.ok(!enoentJson.error.includes('ENOENT_CONTENT_MARKER_'));
+      assert.ok(missingLogs.error.some((l) => l.includes('code=ENOENT') && !l.includes('ENOENT_CONTENT_MARKER_')));
+    } finally {
+      await defaultFailNotifier.close();
+    }
+  } finally {
+    await notifier.close();
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });

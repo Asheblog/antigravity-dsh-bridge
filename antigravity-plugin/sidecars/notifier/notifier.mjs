@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.2';
+const VERSION = '0.5.3';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_FINAL_TEXT_CHARS = 6000;
 const MAX_SEEN_EVENT_IDS = 500;
@@ -174,12 +174,165 @@ function execFileAsync(command, args, options) {
   });
 }
 
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildSecretRegex(secrets) {
+  const unique = [...new Set(secrets.filter((s) => typeof s === 'string' && s.trim().length > 0))]
+    .sort((a, b) => b.length - a.length);
+  if (unique.length === 0) return null;
+  return new RegExp(unique.map(escapeRegExp).join('|'), 'g');
+}
+
+function sanitizeValue(value, maxChars = 400, secretRegex = null) {
+  let raw;
+  if (value === null || value === undefined) {
+    raw = '';
+  } else if (Buffer.isBuffer(value)) {
+    raw = value.toString('utf8');
+  } else if (value instanceof Error) {
+    raw = value.message || String(value);
+  } else if (typeof value === 'string') {
+    raw = value;
+  } else if (typeof value === 'number' || typeof value === 'boolean') {
+    raw = String(value);
+  } else {
+    try {
+      raw = JSON.stringify(value);
+    } catch {
+      raw = String(value);
+    }
+  }
+
+  let clean = raw.replace(/[\r\n]+/g, ' ').trim();
+  if (secretRegex) {
+    clean = clean.replace(secretRegex, '[REDACTED]');
+  }
+  clean = clean.replace(/\bBearer\s+(?!\[REDACTED\](?=$|[\s"',;)]))(?:[^\s"']|\[REDACTED\])+/gi, 'Bearer [REDACTED]');
+
+  if (Number.isFinite(maxChars) && maxChars > 0 && clean.length > maxChars) {
+    const suffix = '...[truncated]';
+    if (maxChars <= suffix.length) {
+      return clean.slice(0, maxChars);
+    }
+    return `${clean.slice(0, maxChars - suffix.length)}${suffix}`;
+  }
+  return clean;
+}
+
+function extractSendErrorDetails(err, sanitizeLogValue, formattedContent = '') {
+  const stderr = sanitizeLogValue(err?.stderr, 400);
+  const stdout = sanitizeLogValue(err?.stdout, 400);
+  const exitCode =
+    typeof err?.exitCode === 'number' && Number.isFinite(err.exitCode)
+      ? err.exitCode
+      : typeof err?.code === 'number' && Number.isFinite(err.code)
+        ? err.code
+        : null;
+  const rawCode = err?.code;
+  const responseCode =
+    typeof rawCode === 'string' && rawCode.trim()
+      ? sanitizeLogValue(rawCode.trim(), 64)
+      : 'SEND_MESSAGE_FAILED';
+  const logCode =
+    rawCode !== undefined && rawCode !== null && rawCode !== ''
+      ? sanitizeLogValue(String(rawCode), 64)
+      : exitCode !== null
+        ? String(exitCode)
+        : 'none';
+  const signal = typeof err?.signal === 'string' && err.signal.trim() ? sanitizeLogValue(err.signal.trim(), 40) : null;
+  const killed = Boolean(err?.killed);
+
+  const buildExecSummary = () => {
+    const parts = [];
+    if (killed) parts.push('killed');
+    if (exitCode !== null) parts.push(`exitCode=${exitCode}`);
+    else if (typeof rawCode === 'string' && rawCode.trim()) parts.push(`code=${rawCode.trim()}`);
+    if (signal) parts.push(`signal=${signal}`);
+    return `agentapi send-message failed${parts.length ? ` (${parts.join(', ')})` : ''}`;
+  };
+
+  let reasonRaw = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  const cmd = typeof err?.cmd === 'string' ? err.cmd : '';
+  if (cmd && reasonRaw.startsWith(`Command failed: ${cmd}`)) {
+    const trailing = reasonRaw.slice(`Command failed: ${cmd}`.length).trim();
+    const trailingClean = sanitizeLogValue(trailing, 400);
+    const summary = buildExecSummary();
+    reasonRaw = trailingClean && trailingClean !== stderr ? `${summary}: ${trailingClean}` : summary;
+  } else if (/^Command failed:\s+.*\bsend-message\b[^\r\n]*/i.test(reasonRaw)) {
+    const trailing = reasonRaw.replace(/^Command failed:\s+.*\bsend-message\b[^\r\n]*/i, '').trim();
+    const trailingClean = sanitizeLogValue(trailing, 400);
+    const summary = buildExecSummary();
+    reasonRaw = trailingClean && trailingClean !== stderr ? `${summary}: ${trailingClean}` : summary;
+  } else if (formattedContent && formattedContent.length > 40 && reasonRaw.includes(formattedContent)) {
+    reasonRaw = reasonRaw.replaceAll(formattedContent, '[content]');
+  }
+
+  let reason = sanitizeLogValue(reasonRaw, 240);
+  if (!reason) {
+    reason = buildExecSummary();
+  }
+
+  let combinedError = reason;
+  if (stderr) {
+    if (!reason) {
+      combinedError = stderr;
+    } else if (reason === stderr || reason.endsWith(stderr)) {
+      combinedError = reason;
+    } else {
+      combinedError = sanitizeLogValue(`${reason}: ${stderr}`, 400);
+    }
+  }
+
+  return {
+    stderr,
+    stdout,
+    exitCode,
+    responseCode,
+    logCode,
+    signal,
+    killed,
+    reason,
+    error: combinedError,
+  };
+}
+
 export async function createNotifierServer(options = {}) {
   const token = options.token || randomBytes(32).toString('hex');
   const endpointFile = options.endpointPath || defaultSidecarEndpointPath();
   const env = options.env || process.env;
   const startedAt = new Date().toISOString();
   const seenEvents = new Set();
+  const sendTimeoutMs =
+    typeof options.sendTimeoutMs === 'number' && Number.isFinite(options.sendTimeoutMs) && options.sendTimeoutMs > 0
+      ? options.sendTimeoutMs
+      : 15000;
+
+  const secretRegex = buildSecretRegex([
+    token,
+    typeof env?.ANTIGRAVITY_CSRF_TOKEN === 'string' ? env.ANTIGRAVITY_CSRF_TOKEN : '',
+  ]);
+  const sanitizeLogValue = (value, maxChars = 400) => sanitizeValue(value, maxChars, secretRegex);
+
+  const defaultLogger = {
+    info: (line) => console.log(line),
+    warn: (line) => console.warn(line),
+    error: (line) => console.error(line),
+  };
+  const logger = options.logger || defaultLogger;
+  const log = (level, msg) => {
+    const safeMsg = sanitizeLogValue(msg, Infinity);
+    const line = `[${new Date().toISOString()}] [dsh-code-review/notifier] ${safeMsg}`;
+    try {
+      const fn = logger?.[level] ?? (!options.logger ? defaultLogger[level] : logger?.info);
+      if (typeof fn === 'function') {
+        fn.call(logger, line);
+      }
+    } catch {
+      /* ignore logger errors */
+    }
+  };
 
   const defaultSendMessage = async ({ conversationId, title, content }) => {
     const inv = resolveAgentApiInvocation(env);
@@ -187,7 +340,7 @@ export async function createNotifierServer(options = {}) {
     return await execFileAsync(inv.command, args, {
       env,
       shell: inv.shell,
-      timeout: 15000,
+      timeout: sendTimeoutMs,
       windowsHide: true,
       maxBuffer: 1024 * 1024,
     });
@@ -196,14 +349,27 @@ export async function createNotifierServer(options = {}) {
 
   const server = http.createServer(async (req, res) => {
     try {
+      let reqUrl;
+      let reqPath = '/';
+      try {
+        reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        reqPath = reqUrl.pathname;
+      } catch {
+        reqPath = String(req.url || '/').split('?')[0];
+        reqUrl = new URL('/', 'http://127.0.0.1');
+      }
+
       const authHeader = req.headers.authorization || '';
       const prefix = 'Bearer ';
       const supplied = authHeader.startsWith(prefix) ? authHeader.slice(prefix.length) : '';
       if (!tokensEqual(token, supplied)) {
+        log(
+          'warn',
+          `unauthorized method=${sanitizeLogValue(req.method || 'UNKNOWN', 16)} path=${sanitizeLogValue(reqPath, 200)}`,
+        );
         return sendJson(res, 401, { ok: false, code: 'UNAUTHORIZED', error: 'Invalid or missing bearer token' });
       }
 
-      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
       if (req.method === 'GET' && reqUrl.pathname === '/health') {
         const inv = resolveAgentApiInvocation(env);
         return sendJson(res, 200, {
@@ -218,30 +384,83 @@ export async function createNotifierServer(options = {}) {
       }
 
       if (req.method === 'POST' && reqUrl.pathname === '/dsh-event') {
-        const body = await readJsonBody(req);
+        let body;
+        try {
+          body = await readJsonBody(req);
+        } catch (bodyErr) {
+          if (Number(bodyErr?.statusCode) === 400) {
+            const reason = sanitizeLogValue(bodyErr.message || 'Invalid JSON body', 400);
+            log('warn', `invalid /dsh-event reason=${JSON.stringify(reason)}`);
+            return sendJson(res, 400, {
+              ok: false,
+              code: 'BAD_REQUEST',
+              error: reason,
+            });
+          }
+          throw bodyErr;
+        }
+
         const conversationId = typeof body.conversationId === 'string' ? body.conversationId.trim() : '';
         const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
         const event = typeof body.event === 'string' ? body.event.trim() : typeof body.status === 'string' ? body.status.trim() : '';
         if (!conversationId || !sessionId || !event) {
+          const reason = 'conversationId, sessionId, and event are required';
+          log(
+            'warn',
+            `invalid /dsh-event reason=${JSON.stringify(reason)} conversationId=${sanitizeLogValue(conversationId || '-', 120)} sessionId=${sanitizeLogValue(sessionId || '-', 120)} event=${sanitizeLogValue(event || '-', 64)}`,
+          );
           return sendJson(res, 400, {
             ok: false,
             code: 'BAD_REQUEST',
-            error: 'conversationId, sessionId, and event are required',
+            error: reason,
           });
         }
 
         const eventId = typeof body.eventId === 'string' && body.eventId.trim() ? body.eventId.trim() : randomUUID();
         if (seenEvents.has(eventId)) {
+          log(
+            'info',
+            `duplicate /dsh-event skipped eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)}`,
+          );
           return sendJson(res, 200, { ok: true, delivered: true, duplicate: true, eventId, conversationId });
         }
 
         const formatted = formatPushMessage({ ...body, event, sessionId });
-        await sendMessageFn({
-          conversationId,
-          title: formatted.title,
-          content: formatted.content,
-          payload: body,
-        });
+        log(
+          'info',
+          `incoming /dsh-event eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} contentLen=${formatted.content.length}`,
+        );
+
+        const startedSendAt = Date.now();
+        try {
+          await sendMessageFn({
+            conversationId,
+            title: formatted.title,
+            content: formatted.content,
+            payload: body,
+          });
+        } catch (sendErr) {
+          const durationMs = Date.now() - startedSendAt;
+          const details = extractSendErrorDetails(sendErr, sanitizeLogValue, formatted.content);
+          log(
+            'error',
+            `sendMessage failed eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} durationMs=${durationMs} code=${details.logCode} signal=${details.signal || 'none'} killed=${details.killed} error=${JSON.stringify(details.reason)} stderr=${JSON.stringify(details.stderr)} stdout=${JSON.stringify(details.stdout)}`,
+          );
+          return sendJson(res, 500, {
+            ok: false,
+            code: details.responseCode,
+            error: details.error,
+            ...(details.stderr ? { stderr: details.stderr } : {}),
+            ...(details.exitCode !== null ? { exitCode: details.exitCode } : {}),
+            ...(details.signal ? { signal: details.signal } : {}),
+          });
+        }
+
+        const durationMs = Date.now() - startedSendAt;
+        log(
+          'info',
+          `sendMessage succeeded eventId=${sanitizeLogValue(eventId, 120)} event=${sanitizeLogValue(event, 64)} sessionId=${sanitizeLogValue(sessionId, 120)} conversationId=${sanitizeLogValue(conversationId, 120)} durationMs=${durationMs}`,
+        );
 
         seenEvents.add(eventId);
         if (seenEvents.size > MAX_SEEN_EVENT_IDS) {
@@ -261,12 +480,21 @@ export async function createNotifierServer(options = {}) {
 
       return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Unknown route ${req.method} ${reqUrl.pathname}` });
     } catch (error) {
+      const statusCode = Number(error?.statusCode) || 500;
+      const errCode =
+        typeof error?.code === 'string' && error.code.trim()
+          ? sanitizeLogValue(error.code.trim(), 64)
+          : 'INTERNAL_ERROR';
+      const conciseError = sanitizeLogValue(error instanceof Error ? error.message : String(error), 400);
+      log(
+        'error',
+        `request handler error statusCode=${statusCode} code=${errCode} error=${JSON.stringify(conciseError)}`,
+      );
       if (!res.headersSent) {
-        const statusCode = Number(error?.statusCode) || 500;
         sendJson(res, statusCode, {
           ok: false,
-          code: error?.code || 'INTERNAL_ERROR',
-          error: error instanceof Error ? error.message : String(error),
+          code: errCode,
+          error: conciseError,
         });
       }
     }
@@ -324,7 +552,7 @@ if (isEntrypoint) {
   createNotifierServer()
     .then((srv) => {
       console.log(
-        `[dsh-code-review/notifier] listening on ${srv.endpoint.url} (hasLsAddress=${Boolean(process.env.ANTIGRAVITY_LS_ADDRESS)})`,
+        `[${new Date().toISOString()}] [dsh-code-review/notifier] listening on ${srv.endpoint.url} version=${VERSION} hasLsAddress=${Boolean(process.env.ANTIGRAVITY_LS_ADDRESS)} hasCsrfToken=${Boolean(process.env.ANTIGRAVITY_CSRF_TOKEN)}`,
       );
       const shutdown = () => {
         void srv.close().finally(() => process.exit(0));
@@ -333,7 +561,7 @@ if (isEntrypoint) {
       process.on('SIGTERM', shutdown);
     })
     .catch((err) => {
-      console.error('[dsh-code-review/notifier] failed to start:', err);
+      console.error(`[${new Date().toISOString()}] [dsh-code-review/notifier] failed to start:`, err);
       process.exit(1);
     });
 }
