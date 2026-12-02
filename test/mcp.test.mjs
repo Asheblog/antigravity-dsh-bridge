@@ -34,9 +34,14 @@ function createTempRepo(root) {
   return { bareDir, workDir };
 }
 
-function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {}) {
+function startMockBridge(
+  endpointFile,
+  { writeEndpointImmediately = true, sessionStates = {}, watchUnsupported = false } = {},
+) {
   const token = 'test-secret-token';
   const calls = [];
+  const sessionCallbacks = new Map();
+  let isWatchUnsupported = watchUnsupported;
   let seq = 0;
   let sessionCounter = 100;
 
@@ -53,10 +58,12 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
         JSON.stringify({
           ok: true,
           pid: process.pid,
-          version: '0.5.0',
+          version: '0.5.4',
           hasSubagents: true,
           hasJobs: true,
+          hasGoals: true,
           supportsPushCallback: true,
+          supportsWatchReattach: true,
         }),
       );
       return;
@@ -99,6 +106,9 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
       const reused = Boolean(body.sessionId && !body.newSession);
       const sessionId = reused ? body.sessionId : `dsh-sess-${++sessionCounter}`;
       const afterSeq = seq++;
+      if (body.callback) {
+        sessionCallbacks.set(sessionId, body.callback);
+      }
       res.end(
         JSON.stringify({
           ok: true,
@@ -148,11 +158,10 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
       return;
     }
     if (req.method === 'POST' && req.url === '/review/respond') {
-      const rememberedCb = calls
-        .slice()
-        .reverse()
-        .find((c) => c.url === '/review/start' && c.body?.callback)?.body?.callback;
-      const hasCb = Boolean(body.callback || rememberedCb);
+      if (body.callback) {
+        sessionCallbacks.set(body.sessionId, body.callback);
+      }
+      const hasCb = Boolean(body.callback || sessionCallbacks.has(body.sessionId));
       res.end(
         JSON.stringify({
           ok: true,
@@ -161,6 +170,62 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
           sessionId: body.sessionId,
           afterSeq: 10,
           pushRegistered: hasCb,
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/review/messages') {
+      const state = sessionStates[body.sessionId] || {};
+      res.end(
+        JSON.stringify({
+          ok: true,
+          sessionId: body.sessionId,
+          cursor: state.cursor ?? 5,
+          agentRunning: state.agentRunning ?? Boolean(state.running),
+          running: state.running ?? Boolean(state.activeGoal?.drivable),
+          activeGoal: state.activeGoal ?? null,
+          activeJobs: state.activeJobs ?? [],
+          watcherActive: state.watcherActive ?? false,
+          watcherState: state.watcherState ?? (state.watcherActive ? 'watching' : null),
+          hasCallback: Boolean(state.hasCallback ?? sessionCallbacks.has(body.sessionId)),
+          pendingDelivery: Boolean(state.pendingDelivery),
+          messages: state.messages ?? [],
+          finalText: state.finalText ?? '',
+          turnEndReason: state.turnEndReason ?? null,
+          unansweredQuestionCards: state.unansweredQuestionCards ?? [],
+        }),
+      );
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/review/watch') {
+      if (isWatchUnsupported) {
+        res.statusCode = 404;
+        res.end(JSON.stringify({ ok: false, code: 'NOT_FOUND', error: 'Unknown route POST /review/watch' }));
+        return;
+      }
+      const effectiveCb = body.callback || sessionCallbacks.get(body.sessionId) || null;
+      if (!effectiveCb) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, code: 'BAD_REQUEST', error: 'callback is required' }));
+        return;
+      }
+      sessionCallbacks.set(body.sessionId, effectiveCb);
+      const state = (sessionStates[body.sessionId] ??= {});
+      const wasWatching = Boolean(state.watcherActive);
+      state.watcherActive = true;
+      state.hasCallback = true;
+      const watchAfterSeq = Number.isSafeInteger(body.afterSeq) ? body.afterSeq : state.cursor ?? 5;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          sessionId: body.sessionId,
+          alreadyWatching: wasWatching && body.force !== true,
+          pushRegistered: true,
+          watcherActive: true,
+          afterSeq: watchAfterSeq,
+          activeGoal: state.activeGoal ?? null,
+          activeJobs: state.activeJobs ?? [],
+          cursor: state.cursor ?? 5,
         }),
       );
       return;
@@ -176,7 +241,16 @@ function startMockBridge(endpointFile, { writeEndpointImmediately = true } = {})
         writeFileSync(endpointFile, JSON.stringify({ url: `http://127.0.0.1:${port}`, token, pid: process.pid }), 'utf8');
       };
       if (writeEndpointImmediately) writeEndpoint();
-      resolve({ calls, writeEndpoint, close: () => new Promise((r) => server.close(r)) });
+      resolve({
+        calls,
+        sessionStates,
+        sessionCallbacks,
+        setWatchUnsupported: (val) => {
+          isWatchUnsupported = Boolean(val);
+        },
+        writeEndpoint,
+        close: () => new Promise((r) => server.close(r)),
+      });
     });
   });
 }
@@ -294,7 +368,7 @@ test('MCP server supports MCP App resources/settings, strict per_task session is
 
   try {
     const initRes = await mcp.call('initialize', { protocolVersion: '2025-03-26' });
-    assert.equal(initRes.result.serverInfo.version, '0.5.3');
+    assert.equal(initRes.result.serverInfo.version, '0.5.4');
     assert.ok(initRes.result.capabilities.resources);
     assert.ok(initRes.result.capabilities.tools);
 
@@ -534,7 +608,7 @@ test('notifier sidecar resolves agentapi, handles /dsh-event with dedup/truncati
     assert.equal(healthRes.status, 200);
     const healthJson = await healthRes.json();
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, '0.5.3');
+    assert.equal(healthJson.version, '0.5.4');
     assert.equal(healthJson.hasLsAddress, true);
     assert.equal(healthJson.hasCsrfToken, true);
 
@@ -999,6 +1073,286 @@ test('notifier logs structured events, surfaces sanitized HTTP 500 details, and 
     }
   } finally {
     await notifier.close();
+    rmSync(tempRoot, { recursive: true, force: true });
+  }
+});
+
+test('formatPushMessage warns on activeJobs idle pause and keeps completed title when activeJobs is empty', () => {
+  const pausedMsg = formatPushMessage({
+    event: 'completed',
+    sessionId: 'sess-active-jobs',
+    repoPath: '/repo/demo',
+    cursor: 42,
+    activeJobs: [{ id: 'job-1', status: 'running', command: 'npm test' }],
+    finalText: 'Waiting for background test runner...',
+  });
+  assert.equal(pausedMsg.title, 'DSH Code Review 阶段静默（存在未结束后台任务）');
+  assert.doesNotMatch(pausedMsg.title, /已完成/);
+  assert.match(pausedMsg.content, /activeJobs/);
+  assert.match(pausedMsg.content, /严禁.*并发/);
+  assert.match(pausedMsg.content, /dsh_review_messages\(sessionId="sess-active-jobs"\)/);
+
+  const cleanMsg = formatPushMessage({
+    event: 'completed',
+    sessionId: 'sess-done',
+    repoPath: '/repo/demo',
+    cursor: 43,
+    activeJobs: [],
+    finalText: 'status: clean',
+  });
+  assert.equal(cleanMsg.title, 'DSH Code Review 已完成');
+});
+
+test('dsh_review_messages auto-reattaches push via /review/watch when active & detached, and dsh_review_watch registers callback', async () => {
+  const tempRoot = mkdtempSync(join(tmpdir(), 'agy-dsh-watch-'));
+  const dataDir = join(tempRoot, 'plugin-data');
+  const bridgeEndpoint = join(tempRoot, 'endpoint.json');
+  const sidecarEndpoint = join(tempRoot, 'sidecar-endpoint.json');
+  mkdirSync(dataDir, { recursive: true });
+
+  const { workDir } = createTempRepo(tempRoot);
+  const bridge = await startMockBridge(bridgeEndpoint);
+  const notifier = await createNotifierServer({
+    endpointPath: sidecarEndpoint,
+    env: {
+      ANTIGRAVITY_LS_ADDRESS: '127.0.0.1:45678',
+      ANTIGRAVITY_CSRF_TOKEN: 'csrf-watch',
+      ANTIGRAVITY_AGENTAPI_EXE: 'C:\\App\\language_server.exe',
+    },
+    sendMessageFn: async () => ({ stdout: 'ok', stderr: '' }),
+  });
+
+  const mcp = startMcpClient({
+    PLUGIN_DATA: dataDir,
+    DSH_ANTIGRAVITY_ENDPOINT: bridgeEndpoint,
+    DSH_SIDECAR_ENDPOINT: sidecarEndpoint,
+  });
+
+  try {
+    await mcp.call('initialize', { protocolVersion: '2025-03-26' });
+
+    const toolsList = await mcp.call('tools/list', {});
+    const msgTool = toolsList.result.tools.find((t) => t.name === 'dsh_review_messages');
+    const watchTool = toolsList.result.tools.find((t) => t.name === 'dsh_review_watch');
+    assert.ok(msgTool?.inputSchema?.properties?.ensurePush);
+    assert.ok(msgTool?.inputSchema?.properties?.conversationId);
+    assert.ok(watchTool, 'tools/list must include dsh_review_watch');
+    assert.deepEqual(watchTool.inputSchema.required, ['sessionId']);
+
+    writeFileSync(join(workDir, 'watch.js'), 'export const w = 1;\n', 'utf8');
+    git(workDir, ['add', '.']);
+    git(workDir, ['commit', '-m', 'feat: add watch.js']);
+
+    // Seed stored session metadata via dsh_review_start
+    const started = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_start',
+          arguments: { repoPath: workDir, taskSummary: 'Watch recovery test', conversationId: 'conv-watch-1' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(started.sessionId, 'dsh-sess-101');
+
+    // (b1) activeGoal.drivable === true & watcherActive === false -> auto-reattach via /review/watch
+    bridge.sessionStates['dsh-sess-101'] = {
+      running: true,
+      agentRunning: false,
+      activeGoal: { id: 'goal-1', phase: 'active', activation: 'armed', roundsStarted: 1, maxGoalRounds: 5, drivable: true },
+      activeJobs: [],
+      watcherActive: false,
+      cursor: 24,
+      messages: [{ seq: 24, role: 'assistant', text: 'Goal round 2 starting' }],
+    };
+
+    const msgRes1 = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_messages',
+          arguments: { sessionId: 'dsh-sess-101' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(msgRes1.reattachedPush, true);
+    assert.equal(msgRes1.watcherActive, true);
+    assert.equal(msgRes1.activeGoal.drivable, true);
+    assert.match(msgRes1.nextAction, /严禁/);
+    assert.match(msgRes1.nextAction, /dsh_review_cancel/);
+
+    const watchCalls1 = bridge.calls.filter((c) => c.url === '/review/watch');
+    assert.equal(watchCalls1.length, 1);
+    assert.equal(watchCalls1[0].body.sessionId, 'dsh-sess-101');
+    assert.equal(watchCalls1[0].body.afterSeq, 24);
+    assert.equal(watchCalls1[0].body.callback.conversationId, 'conv-watch-1');
+    assert.equal(watchCalls1[0].body.callback.url, `${notifier.endpoint.url}/dsh-event`);
+    assert.equal(watchCalls1[0].body.callback.repoPath, workDir);
+
+    // (b2) ensurePush: false skips /review/watch even when activeJobs/goal active & watcherActive === false
+    bridge.sessionStates['dsh-sess-102'] = {
+      running: false,
+      activeGoal: { id: 'goal-2', phase: 'active', activation: 'armed', drivable: true },
+      activeJobs: [{ id: 'j-9', status: 'running' }],
+      watcherActive: false,
+      cursor: 30,
+      messages: [],
+    };
+    const msgNoReattach = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_messages',
+          arguments: { sessionId: 'dsh-sess-102', ensurePush: false },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(msgNoReattach.reattachedPush, undefined);
+    assert.equal(msgNoReattach.watcherActive, false);
+    assert.match(msgNoReattach.nextAction, /严禁/);
+    assert.match(msgNoReattach.nextAction, /dsh_review_watch/);
+    assert.equal(bridge.calls.filter((c) => c.url === '/review/watch').length, 1);
+
+    // (c) Explicit dsh_review_watch registers push callback with conversationId, afterSeq, repoPath, force
+    const explicitWatch = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_watch',
+          arguments: {
+            sessionId: 'dsh-sess-102',
+            conversationId: 'conv-explicit',
+            repoPath: workDir,
+            afterSeq: 30,
+            force: true,
+          },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(explicitWatch.deliveryMode, 'push');
+    assert.equal(explicitWatch.pushActive, true);
+    assert.equal(explicitWatch.pushRegistered, true);
+    assert.equal(explicitWatch.watcherActive, true);
+    assert.match(explicitWatch.nextAction, /严禁/);
+    assert.match(explicitWatch.nextAction, /不要调用 dsh_review_wait/);
+
+    const lastWatchCall = bridge.calls.findLast((c) => c.url === '/review/watch');
+    assert.equal(lastWatchCall.body.sessionId, 'dsh-sess-102');
+    assert.equal(lastWatchCall.body.afterSeq, 30);
+    assert.equal(lastWatchCall.body.force, true);
+    assert.equal(lastWatchCall.body.callback.conversationId, 'conv-explicit');
+    assert.equal(lastWatchCall.body.callback.repoPath, workDir);
+
+    // Settled session does not reattach or emit active nextAction
+    bridge.sessionStates['dsh-sess-103'] = {
+      running: false,
+      activeGoal: null,
+      activeJobs: [],
+      watcherActive: false,
+      cursor: 40,
+      messages: [],
+    };
+    const settledMsg = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_messages',
+          arguments: { sessionId: 'dsh-sess-103', conversationId: 'conv-settled' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(settledMsg.reattachedPush, undefined);
+    assert.equal(settledMsg.nextAction, undefined);
+
+    // Older bridge returning 404 on /review/watch does not fail dsh_review_messages
+    bridge.setWatchUnsupported(true);
+    bridge.sessionStates['dsh-sess-104'] = {
+      running: true,
+      activeGoal: null,
+      activeJobs: [],
+      watcherActive: false,
+      cursor: 7,
+      messages: [],
+    };
+    const oldBridgeMsgCall = await mcp.call('tools/call', {
+      name: 'dsh_review_messages',
+      arguments: { sessionId: 'dsh-sess-104', conversationId: 'conv-old' },
+    });
+    assert.equal(oldBridgeMsgCall.result.isError, undefined);
+    const oldBridgeMsg = JSON.parse(oldBridgeMsgCall.result.content[0].text);
+    assert.equal(oldBridgeMsg.reattachedPush, false);
+    assert.equal(oldBridgeMsg.reattachReason, 'bridge_no_watch_reattach');
+    assert.match(oldBridgeMsg.nextAction, /严禁/);
+    assert.match(oldBridgeMsg.nextAction, /dsh_review_wait/);
+
+    // Older bridge returning 404 on dsh_review_watch falls back cleanly to wait mode
+    const oldBridgeWatch = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_watch',
+          arguments: { sessionId: 'dsh-sess-104', conversationId: 'conv-old', afterSeq: 7 },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(oldBridgeWatch.deliveryMode, 'wait');
+    assert.equal(oldBridgeWatch.pushActive, false);
+    assert.equal(oldBridgeWatch.pushUnavailableReason, 'bridge_no_watch_reattach');
+    assert.match(oldBridgeWatch.nextAction, /dsh_review_wait/);
+
+    // Offline sidecar on dsh_review_messages (even when bridge has hasCallback: true) must NOT call /review/watch or report reattachedPush: true
+    bridge.setWatchUnsupported(false);
+    await notifier.close();
+
+    bridge.sessionStates['dsh-sess-offline-cb'] = {
+      running: true,
+      activeGoal: { id: 'goal-offline', phase: 'active', activation: 'armed', drivable: true },
+      activeJobs: [],
+      watcherActive: false,
+      hasCallback: true,
+      cursor: 15,
+      messages: [],
+    };
+    const watchCountBeforeOffline = bridge.calls.filter((c) => c.url === '/review/watch').length;
+    const offlineMsgs = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_messages',
+          arguments: { sessionId: 'dsh-sess-offline-cb', conversationId: 'conv-offline' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(bridge.calls.filter((c) => c.url === '/review/watch').length, watchCountBeforeOffline);
+    assert.equal(offlineMsgs.reattachedPush, false);
+    assert.equal(offlineMsgs.watcherActive, false);
+    assert.ok(offlineMsgs.reattachReason);
+    assert.match(offlineMsgs.nextAction, /严禁/);
+    assert.match(offlineMsgs.nextAction, /dsh_review_wait/);
+
+    // Also when conversationId is omitted + hasCallback: true + Sidecar offline, must NOT reuse stale callback
+    const offlineMsgsNoConv = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_messages',
+          arguments: { sessionId: 'dsh-sess-offline-cb' },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(bridge.calls.filter((c) => c.url === '/review/watch').length, watchCountBeforeOffline);
+    assert.equal(offlineMsgsNoConv.reattachedPush, false);
+    assert.equal(offlineMsgsNoConv.watcherActive, false);
+    assert.match(offlineMsgsNoConv.nextAction, /dsh_review_wait/);
+
+    // Offline sidecar on dsh_review_watch falls back cleanly to wait mode
+    const offlineWatch = JSON.parse(
+      (
+        await mcp.call('tools/call', {
+          name: 'dsh_review_watch',
+          arguments: { sessionId: 'dsh-sess-102', conversationId: 'conv-explicit', afterSeq: 30 },
+        })
+      ).result.content[0].text,
+    );
+    assert.equal(offlineWatch.deliveryMode, 'wait');
+    assert.equal(offlineWatch.pushActive, false);
+    assert.match(offlineWatch.nextAction, /dsh_review_wait/);
+  } finally {
+    await mcp.close();
+    await notifier.close();
+    await bridge.close();
     rmSync(tempRoot, { recursive: true, force: true });
   }
 });

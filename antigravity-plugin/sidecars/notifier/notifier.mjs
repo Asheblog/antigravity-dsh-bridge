@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const VERSION = '0.5.3';
+const VERSION = '0.5.4';
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_FINAL_TEXT_CHARS = 6000;
 const MAX_SEEN_EVENT_IDS = 500;
@@ -75,6 +75,30 @@ export function formatPushMessage(payload = {}) {
     };
   }
 
+  const isActiveJobsPause = event === 'completed' && Array.isArray(payload.activeJobs) && payload.activeJobs.length > 0;
+  if (isActiveJobsPause) {
+    const lines = [
+      `DeepSeek Harness Desktop 进入阶段静默（idle），但检测到仍有未结束的后台任务（activeJobs），本次代码评审可能尚未真正结束。`,
+      `- sessionId: \`${sessionId}\``,
+      ...(repoPath ? [`- repoPath: \`${repoPath}\``] : []),
+      `- cursor: ${cursor}`,
+      `- activeJobs: ${JSON.stringify(payload.activeJobs)}`,
+      ...(Array.isArray(payload.warnings) && payload.warnings.length > 0 ? [`- warnings: ${payload.warnings.join('; ')}`] : []),
+      '',
+      '### 最近输出摘要',
+      payload.finalText ? truncateText(payload.finalText, MAX_FINAL_TEXT_CHARS) : '(暂无文本输出，可调用 dsh_review_messages 查看详细历史)',
+      '',
+      '### 严禁并发操作，请先核实 DSH 状态',
+      `1. **严禁立即在同一仓库（\`${repoPath || '.'}\`）并发运行 build、测试、文件修改或 \`git push\`**，以免与 DSH 后台任务发生冲突；`,
+      `2. 请先调用 \`dsh_review_messages(sessionId="${sessionId}")\` 核实 DSH 是否真正完成（若 DSH 仍处于 \`running\`、\`activeGoal.drivable\` 或 \`activeJobs\` 未清空，\`dsh_review_messages\` 会自动重新挂载推送回调）；`,
+      `3. 仅在确认 \`running === false\`、无活跃 Goal 且 \`activeJobs\` 已清空（或已显式调用 \`dsh_review_cancel\` 中止）后，再核查 \`git status\` 与 \`git log\` 并向用户汇报。`,
+    ];
+    return {
+      title: 'DSH Code Review 阶段静默（存在未结束后台任务）',
+      content: lines.join('\n'),
+    };
+  }
+
   const lines = [
     `DeepSeek Harness Desktop 已完成本次代码评审与交付任务（status: completed）。`,
     `- sessionId: \`${sessionId}\``,
@@ -83,9 +107,6 @@ export function formatPushMessage(payload = {}) {
   ];
   if (Array.isArray(payload.warnings) && payload.warnings.length > 0) {
     lines.push(`- warnings: ${payload.warnings.join('; ')}`);
-  }
-  if (Array.isArray(payload.activeJobs) && payload.activeJobs.length > 0) {
-    lines.push(`- activeJobs (remaining when settled): ${JSON.stringify(payload.activeJobs)}`);
   }
   lines.push(
     '',

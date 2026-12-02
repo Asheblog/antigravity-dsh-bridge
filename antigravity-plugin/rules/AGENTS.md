@@ -21,13 +21,16 @@
 4. **事件推送与等待模式**：
    - 调用 `dsh_review_start` 后，若返回 `deliveryMode: "push"`（即 `dsh-code-review/notifier` Sidecar 已接管回调）：**不要再循环调用 `dsh_review_wait`**，向用户简述已转交 DSH 后台评审后直接结束本轮，等待 DSH 在完成或需要决策时通过 `agentapi send-message` 自动唤醒当前对话。
    - 若返回 `deliveryMode: "wait"`（例如 Sidecar 未启用、CLI/IDE 环境或显式指定 `waitMode: "wait"`），则按常规调用 `dsh_review_wait`；若返回 `status: "running"`，继续传入同一 `sessionId` 和 `afterSeq` 调用 `dsh_review_wait` 直到完成或返回 `input_required`。
-5. **DSH 发起询问/确认时由 Antigravity 代为决策**：无论通过主动推送唤醒还是 `dsh_review_wait` 返回 `status: "input_required"`（包括 `ask_user_question` 弹窗、`deep-ptc` 的 `ask_user` 提问卡片或工具审批），**必须由 Antigravity 结合当前任务目标与工程最佳实践直接替用户做出决策**（优先选择符合目标、安全且无破坏性的推荐方案），立即调用 `dsh_review_respond` 提交选择/批准：若返回 `deliveryMode: "push"` 则结束本轮等待下次唤醒，否则继续 `dsh_review_wait` 直到完成——**不要把这类常规技术决策再转抛给用户**（仅在确实缺少外部密钥/账号授权或涉及任务范围外不可逆破坏操作时才请用户介入），并在最终汇报中简要说明替 DSH 做出的关键决策。
+5. **严禁并发冲突与断连恢复（重要）**：
+   - **严禁在同一仓库并发操作**：只要 DSH 评审会话仍在运行（`running: true`）、存在活跃 Goal（`activeGoal.drivable === true`）或仍有后台构建/测试任务（`activeJobs` 非空），Antigravity **绝对禁止**在同一仓库并发运行构建、测试、编辑文件或任何 Git 命令（`commit` / `merge` / `rebase` / `push` 等），除非先显式调用 `dsh_review_cancel` 中止会话。
+   - **断连/人工停止或阶段静默提醒的恢复**：若用户中途停止了当前等待轮次、Sidecar 推送了「阶段静默（存在未结束后台任务）」提醒、或不确定 DSH 是否仍在后台推进，**必须先调用 `dsh_review_messages(sessionId)`**（或 `dsh_review_watch(sessionId)`）核实真实状态，切勿直接接管仓库或重复执行测试/Git。若会话仍在进行且 `watcherActive: false`，`dsh_review_messages`（默认 `ensurePush: true`）与 `dsh_review_watch` 会自动通过 `/review/watch` 重新挂载 Sidecar 推送通知，核实未结束后继续等待推送即可。
+6. **DSH 发起询问/确认时由 Antigravity 代为决策**：无论通过主动推送唤醒还是 `dsh_review_wait` 返回 `status: "input_required"`（包括 `ask_user_question` 弹窗、`deep-ptc` 的 `ask_user` 提问卡片或工具审批），**必须由 Antigravity 结合当前任务目标与工程最佳实践直接替用户做出决策**（优先选择符合目标、安全且无破坏性的推荐方案），立即调用 `dsh_review_respond` 提交选择/批准：若返回 `deliveryMode: "push"` 则结束本轮等待下次唤醒，否则继续 `dsh_review_wait` 直到完成——**不要把这类常规技术决策再转抛给用户**（仅在确实缺少外部密钥/账号授权或涉及任务范围外不可逆破坏操作时才请用户介入），并在最终汇报中简要说明替 DSH 做出的关键决策。
 
 ## 4. 例外处理与最终汇报
 
 - **用户明确要求跳过**：若用户明确提出“本次跳过 DSH review”或“先不 review”，直接跳过并说明。
 - **用户要求暂不推送远端**：若用户明确要求“先不推 GitHub / 暂不推送远程仓库”，调用 `dsh_review_start` 时传 `autoMergePush: false`。
-- **真实核验与汇报**：DSH 完成后检查仓库 `git status` 与 `git log -n 3 --oneline`，向用户清晰汇报：
+- **真实核验与汇报**：仅在确认 DSH 已真正完成（`running === false`、`!activeGoal?.drivable` 且 `activeJobs` 为空）后，再检查仓库 `git status` 与 `git log -n 3 --oneline`，向用户清晰汇报：
   1. DSH 发现了什么问题（或未发现问题）；
   2. 做了什么修复与测试验证；
   3. 已合并到哪个主分支及推送到远程仓库的最新 commit SHA（若发生阻塞则说明具体原因）。

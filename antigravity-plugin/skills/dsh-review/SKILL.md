@@ -31,13 +31,15 @@ After `dsh_review_start` returns:
 
 - **Push Mode (`deliveryMode === "push"`)**: The `dsh-code-review/notifier` Sidecar is online and registered for this `conversationId`. Do **NOT** call `dsh_review_wait` in a polling loop. Briefly tell the user that DSH Code Review is running asynchronously with event push enabled, and end the turn — DSH will automatically wake this conversation via `agentapi send-message` as soon as it finishes or needs a decision.
 - **Wait Mode (`deliveryMode === "wait"`)**: Call `dsh_review_wait` with the returned `sessionId`, `afterSeq`, and `repoPath`:
-  - If `status === "running"`: DSH (or its subagents / background test jobs) is still working. Call `dsh_review_wait` again with the **same** `sessionId` and `afterSeq` until it settles.
+  - If `status === "running"`: DSH (or its Goal rounds / subagents / background test jobs) is still working. Call `dsh_review_wait` again with the **same** `sessionId` and `afterSeq` until it settles.
+- **Strict Anti-Collision While DSH Is Active**: As long as the DSH session is running (`running === true`), has an active Goal (`activeGoal.drivable === true`), or has running background build/test jobs (`activeJobs` non-empty), Antigravity **MUST NOT** run competing builds, tests, file edits, or Git operations (`commit`, `merge`, `rebase`, `push`, etc.) on the same repository unless `dsh_review_cancel` is explicitly called first.
+- **Interrupted Wait & Detached Watcher Recovery (`dsh_review_messages` / `dsh_review_watch`)**: If the user manually stopped Antigravity mid-wait, or Sidecar delivered `DSH Code Review 阶段静默（存在未结束后台任务）`, call `dsh_review_messages(sessionId, conversationId)` first instead of touching the repo. If the session is still active and `watcherActive === false`, `dsh_review_messages` (with default `ensurePush: true`) automatically re-attaches the Sidecar push callback via `/review/watch` (or call `dsh_review_watch` directly), allowing you to keep waiting via push.
 - **Autonomous Decisions (`input_required` via push or `dsh_review_wait`)**: DSH popped a question (`ask_user_question` / `deep-ptc` `ask_user` card) or tool approval (`approval/request`). **Antigravity MUST make the engineering decision directly on behalf of the user** (preferring recommended / safe options aligned with the task goal), call `dsh_review_respond` with `sessionId`, `interactionId`, and `answers` / `decision` / `replyText`, and then either wait for the next push wakeup (`deliveryMode === "push"`) or resume `dsh_review_wait` (`deliveryMode === "wait"`). Do **not** relay routine decisions back to the user unless external credentials/permissions are missing or an out-of-scope irreversible action is requested.
 - If launching DSH failed (e.g., UAC declined or executable not found), report the exact error to the user.
 
 ## Step 4: Verify Local/Remote Git State and Report
 
-Once DSH completes (via Sidecar push wakeup or `dsh_review_wait` returning `completed`):
+Once DSH genuinely completes (`running === false`, `!activeGoal?.drivable`, and `activeJobs` is empty — via Sidecar push wakeup or `dsh_review_wait` returning `completed`):
 
 1. Verify `postGit` or run `git status --short` and `git log -n 3 --oneline` in `repoPath`.
 2. Report clearly to the user:

@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path';
 export const name = 'antigravity-dsh-bridge';
 export const inject = ['sessionController', 'workspaceRegistry', 'agents', 'sessions', 'llm'];
 
-const VERSION = '0.5.3';
+const VERSION = '0.5.4';
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const QUESTION_CARD_TOOLS = new Set(['ask_user', 'ask_user_question', 'question']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1', '[::1]']);
@@ -140,10 +140,31 @@ function parseJsonSafe(raw) {
   }
 }
 
+function inspectActiveGoal(ctx, agent) {
+  if (!agent) return null;
+  const goal = ctx.get?.('goals')?.get?.(agent);
+  if (!goal) return null;
+  return {
+    id: goal.id ?? null,
+    phase: goal.phase ?? null,
+    activation: goal.activation ?? null,
+    roundsStarted: goal.roundsStarted ?? null,
+    maxGoalRounds: goal.maxGoalRounds ?? null,
+    drivable: goal.phase === 'active' && goal.activation === 'armed',
+  };
+}
+
+function hasTerminalReviewStatus(text) {
+  return (
+    typeof text === 'string' &&
+    /(?:^|[\n\r*`#\s])(?:status|状态)[`*]*\s*[:：][`*\s]*(?:clean|fixed_and_pushed|blocked)\b/i.test(text)
+  );
+}
+
 function extractMessagesFromSession(agent, afterSeq = -1, maxMessages = 50) {
   const session = agent?.session;
   if (!session || typeof session.eventAt !== 'function') {
-    return { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
+    return { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [], awaitedJobIds: [] };
   }
   const startSeq = Math.max(0, Number.isSafeInteger(afterSeq) ? afterSeq + 1 : 0);
   const totalSeq = Number(session.seq ?? 0);
@@ -151,25 +172,35 @@ function extractMessagesFromSession(agent, afterSeq = -1, maxMessages = 50) {
   let finalText = '';
   let turnEndReason = null;
   let unansweredQuestionCards = [];
+  let awaitedJobIds = [];
 
-  for (let seq = startSeq; seq < totalSeq; seq += 1) {
+  // Scan awaitedJobIds from seq 0 (resetting on user/message) so mid-turn /review/watch or /review/respond never misses an active goal_wait_for_job.
+  for (let seq = 0; seq < totalSeq; seq += 1) {
     const event = session.eventAt(seq);
     if (!event) continue;
-    if (event.type === 'assistant/message') {
-      const text = extractBlocksText(event.data?.message?.content);
-      if (text) {
-        finalText = text;
-        collected.push({ seq, role: 'assistant', text, time: event.time ?? null });
+    if (event.type === 'user/message') {
+      awaitedJobIds = [];
+      if (seq >= startSeq) {
+        unansweredQuestionCards = [];
+        finalText = '';
+        turnEndReason = null;
+        const text = extractBlocksText(event.data?.message?.content);
+        if (text) {
+          collected.push({ seq, role: 'user', text, time: event.time ?? null });
+        }
       }
-    } else if (event.type === 'user/message') {
-      unansweredQuestionCards = [];
-      const text = extractBlocksText(event.data?.message?.content);
-      if (text) {
-        collected.push({ seq, role: 'user', text, time: event.time ?? null });
-      }
-    } else if (event.type === 'tool/call') {
+      continue;
+    }
+    if (event.type === 'tool/call') {
       const toolName = event.data?.name || event.data?.toolName || event.data?.call?.name;
-      if (QUESTION_CARD_TOOLS.has(toolName)) {
+      if (toolName === 'goal_wait_for_job') {
+        const parsed = parseJsonSafe(event.data?.arguments ?? event.data?.args ?? event.data?.call?.arguments);
+        const rawJobId = parsed?.job_id || parsed?.jobId;
+        const jobId = typeof rawJobId === 'string' ? rawJobId.trim() : rawJobId != null ? String(rawJobId).trim() : '';
+        if (jobId && !awaitedJobIds.includes(jobId)) {
+          awaitedJobIds.push(jobId);
+        }
+      } else if (seq >= startSeq && QUESTION_CARD_TOOLS.has(toolName)) {
         const parsed = parseJsonSafe(event.data?.arguments ?? event.data?.args ?? event.data?.call?.arguments);
         if (parsed && (Array.isArray(parsed.questions) || typeof parsed.question === 'string' || typeof parsed.prompt === 'string')) {
           const callId = String(event.data?.callId || event.data?.id || seq);
@@ -186,13 +217,22 @@ function extractMessagesFromSession(agent, afterSeq = -1, maxMessages = 50) {
           });
         }
       }
+      continue;
+    }
+    if (seq < startSeq) continue;
+    if (event.type === 'assistant/message') {
+      const text = extractBlocksText(event.data?.message?.content);
+      if (text) {
+        finalText = text;
+        collected.push({ seq, role: 'assistant', text, time: event.time ?? null });
+      }
     } else if (event.type === 'turn/end') {
       turnEndReason = event.data?.reason ?? null;
     }
   }
 
   const bounded = maxMessages > 0 && collected.length > maxMessages ? collected.slice(-maxMessages) : collected;
-  return { messages: bounded, finalText, turnEndReason, unansweredQuestionCards };
+  return { messages: bounded, finalText, turnEndReason, unansweredQuestionCards, awaitedJobIds };
 }
 
 function extractMessagesFromWaitOutput(output, maxMessages = 50) {
@@ -215,17 +255,34 @@ function extractMessagesFromWaitOutput(output, maxMessages = 50) {
   return { messages: bounded, finalText, turnEndReason: output?.reason ?? null };
 }
 
-function listActiveJobs(ctx, sessionId) {
+function getRawActiveJobs(ctx, sessionId) {
   const jobs = ctx.get?.('jobs');
   if (!jobs || typeof jobs.list !== 'function') return [];
   const items = jobs.list(sessionId) ?? [];
-  return items
-    .filter((job) => job && (job.status === 'running' || job.status === 'stopping'))
-    .map((job) => ({
-      id: job.id,
-      status: job.status,
-      command: job.command ?? job.label ?? null,
-    }));
+  return items.filter((job) => job && (job.status === 'running' || job.status === 'stopping'));
+}
+
+function listActiveJobs(ctx, sessionId) {
+  return getRawActiveJobs(ctx, sessionId).map((job) => ({
+    id: job.id,
+    status: job.status,
+    command: job.command ?? job.label ?? null,
+  }));
+}
+
+function computeJobsActivitySignature(ctx, sessionId) {
+  return getRawActiveJobs(ctx, sessionId)
+    .map((job) =>
+      [
+        job.id ?? '',
+        job.status ?? '',
+        job.updatedAt ?? '',
+        job.outputLength ?? '',
+        job.bytes ?? '',
+      ].join(':'),
+    )
+    .sort()
+    .join('|');
 }
 
 function delay(ms, signal) {
@@ -281,7 +338,8 @@ export async function createBridgeServer(ctx, options = {}) {
   const watcherTtlMs = options.watcherTtlMs ?? 24 * 60 * 60 * 1000;
   const settleMs = options.settleMs ?? 300;
   const pollSliceMs = options.pollSliceMs ?? 1000;
-  const activeJobsGraceMs = options.activeJobsGraceMs ?? 15000;
+  const activeJobsGraceMs = options.activeJobsGraceMs ?? 60000;
+  const activeJobsUnfinishedGraceMs = options.activeJobsUnfinishedGraceMs ?? 600000;
   const callbackTimeoutMs = options.callbackTimeoutMs ?? 20000;
   const callbackRetryDelaysMs =
     Array.isArray(options.callbackRetryDelaysMs) && options.callbackRetryDelaysMs.length > 0
@@ -1066,9 +1124,11 @@ export async function createBridgeServer(ctx, options = {}) {
       version: VERSION,
       hasSubagents: Boolean(ctx.get?.('subagents')),
       hasJobs: Boolean(ctx.get?.('jobs')),
+      hasGoals: Boolean(ctx.get?.('goals')),
       hasAgentPresets: Boolean(ctx.get?.('agentPresets')),
       hasPermissionPresets: Boolean(ctx.get?.('permissionPresets')),
       supportsPushCallback: true,
+      supportsWatchReattach: true,
       activeWatchers: activeWatchers.size,
       pendingDeliveries,
     });
@@ -1356,10 +1416,17 @@ export async function createBridgeServer(ctx, options = {}) {
     });
   }
 
-  async function waitForSessionSettlement(sessionId, { afterSeq = -1, maxMessages = 50, timeoutMs = 150000, signal } = {}) {
+  async function waitForSessionSettlement(
+    sessionId,
+    { afterSeq = -1, maxMessages = 50, timeoutMs = 150000, signal, idleState } = {},
+  ) {
     const deadlineMs = Date.now() + timeoutMs;
-    let jobsIdleSince = null;
-    let jobsIdleSeq = null;
+    const tracker = idleState ?? { jobsIdleSince: null, jobsIdleSeq: null, jobsSignature: null };
+    const resetJobIdle = () => {
+      tracker.jobsIdleSince = null;
+      tracker.jobsIdleSeq = null;
+      tracker.jobsSignature = null;
+    };
 
     while (!disposed && !signal?.aborted) {
       const earlyInteraction = getPendingInteractionForSession(sessionId);
@@ -1367,7 +1434,7 @@ export async function createBridgeServer(ctx, options = {}) {
         const live = ctx.agents.get(sessionId);
         const extracted = live
           ? extractMessagesFromSession(live, afterSeq, maxMessages)
-          : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
+          : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [], awaitedJobIds: [] };
         return {
           status: 'input_required',
           sessionId,
@@ -1382,14 +1449,19 @@ export async function createBridgeServer(ctx, options = {}) {
       const remaining = deadlineMs - Date.now();
       if (remaining <= 0) {
         const live = ctx.agents.get(sessionId);
+        const activeGoal = inspectActiveGoal(ctx, live);
+        const activeJobs = listActiveJobs(ctx, sessionId);
+        const waitingOn = activeGoal?.drivable ? 'goal' : activeJobs.length > 0 ? 'jobs' : undefined;
         const extracted = live
           ? extractMessagesFromSession(live, afterSeq, maxMessages)
-          : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [] };
+          : { messages: [], finalText: '', turnEndReason: null, unansweredQuestionCards: [], awaitedJobIds: [] };
         return {
           status: 'running',
+          ...(waitingOn ? { waitingOn } : {}),
+          ...(activeGoal ? { activeGoal } : {}),
           sessionId,
           cursor: live ? Number(live.session?.seq ?? 0) - 1 : afterSeq,
-          activeJobs: listActiveJobs(ctx, sessionId),
+          activeJobs,
           ...extracted,
         };
       }
@@ -1445,14 +1517,19 @@ export async function createBridgeServer(ctx, options = {}) {
 
       if (waitRes.reason === 'timeout') {
         const live = ctx.agents.get(sessionId);
+        const activeGoal = inspectActiveGoal(ctx, live);
+        const activeJobs = listActiveJobs(ctx, sessionId);
+        const waitingOn = activeGoal?.drivable ? 'goal' : activeJobs.length > 0 ? 'jobs' : undefined;
         const extracted = live
           ? extractMessagesFromSession(live, afterSeq, maxMessages)
           : extractMessagesFromWaitOutput(waitRes.output, maxMessages);
         return {
           status: 'running',
+          ...(waitingOn ? { waitingOn } : {}),
+          ...(activeGoal ? { activeGoal } : {}),
           sessionId,
           cursor: waitRes.state?.cursor ?? afterSeq,
-          activeJobs: listActiveJobs(ctx, sessionId),
+          activeJobs,
           ...extracted,
         };
       }
@@ -1472,17 +1549,15 @@ export async function createBridgeServer(ctx, options = {}) {
 
       const hasInbox = (agent.inbox?.nextTurn?.length ?? 0) > 0 || (agent.inbox?.nextStep?.length ?? 0) > 0;
       if (hasInbox || agent.status !== 'idle') {
-        jobsIdleSince = null;
-        jobsIdleSeq = null;
+        resetJobIdle();
         const sleepMs = Math.min(250, Math.max(0, deadlineMs - Date.now()));
         if (sleepMs > 0) await delay(sleepMs, signal);
         continue;
       }
 
       const curSeq = agent.session?.seq;
-      if (curSeq !== jobsIdleSeq) {
-        jobsIdleSince = null;
-        jobsIdleSeq = null;
+      if (curSeq !== tracker.jobsIdleSeq) {
+        resetJobIdle();
       }
 
       const subRemaining = deadlineMs - Date.now();
@@ -1504,6 +1579,30 @@ export async function createBridgeServer(ctx, options = {}) {
         };
       }
       if (subOutcome.worked || agent.status !== 'idle' || agent.session?.seq !== seqBeforeSub) {
+        if (subOutcome.worked) resetJobIdle();
+        continue;
+      }
+
+      const sleepForSlice = async (capMs, onExpired) => {
+        const sleepMs = Math.min(capMs, Math.max(0, deadlineMs - Date.now()));
+        if (sleepMs <= 0) return onExpired();
+        await delay(sleepMs, signal);
+        return null;
+      };
+
+      const activeGoal = inspectActiveGoal(ctx, agent);
+      if (activeGoal?.drivable) {
+        resetJobIdle();
+        const expired = await sleepForSlice(pollSliceMs, () => ({
+          status: 'running',
+          waitingOn: 'goal',
+          activeGoal,
+          sessionId,
+          cursor: Number(agent.session?.seq ?? 0) - 1,
+          activeJobs: listActiveJobs(ctx, agent.id),
+          ...extractMessagesFromSession(agent, afterSeq, maxMessages),
+        }));
+        if (expired) return expired;
         continue;
       }
 
@@ -1512,51 +1611,52 @@ export async function createBridgeServer(ctx, options = {}) {
       let jobsWarnings = [];
       if (activeJobs.length > 0) {
         const peek = extractMessagesFromSession(agent, afterSeq, maxMessages);
+        const returnJobsRunning = () => ({
+          status: 'running',
+          waitingOn: 'jobs',
+          ...(activeGoal ? { activeGoal } : {}),
+          sessionId,
+          cursor: Number(agent.session?.seq ?? 0) - 1,
+          activeJobs,
+          ...peek,
+        });
+        const hasAwaitedRunningJob = activeJobs.some((job) => peek.awaitedJobIds.includes(job.id));
+        if (hasAwaitedRunningJob) {
+          resetJobIdle();
+          const expired = await sleepForSlice(pollSliceMs, returnJobsRunning);
+          if (expired) return expired;
+          continue;
+        }
         if (peek.finalText || peek.turnEndReason) {
-          if (jobsIdleSince === null) {
-            jobsIdleSince = Date.now();
-            jobsIdleSeq = curSeq;
+          const effectiveGraceMs = hasTerminalReviewStatus(peek.finalText)
+            ? activeJobsGraceMs
+            : Math.max(activeJobsGraceMs, activeJobsUnfinishedGraceMs);
+          const signature = computeJobsActivitySignature(ctx, agent.id);
+          if (tracker.jobsIdleSince === null || signature !== tracker.jobsSignature) {
+            tracker.jobsIdleSince = Date.now();
+            tracker.jobsIdleSeq = curSeq;
+            tracker.jobsSignature = signature;
           }
-          const elapsedIdle = Date.now() - jobsIdleSince;
-          if (elapsedIdle >= activeJobsGraceMs) {
+          const elapsedIdle = Date.now() - tracker.jobsIdleSince;
+          if (elapsedIdle >= effectiveGraceMs) {
             residualJobs = activeJobs;
             jobsWarnings = [
               'Session became idle with final output while background job(s) remained active; treating review as completed.',
             ];
           } else {
-            const sleepMs = Math.min(
-              pollSliceMs,
-              Math.max(10, activeJobsGraceMs - elapsedIdle),
-              Math.max(0, deadlineMs - Date.now()),
-            );
-            if (sleepMs <= 0) {
-              return {
-                status: 'running',
-                waitingOn: 'jobs',
-                sessionId,
-                cursor: Number(agent.session?.seq ?? 0) - 1,
-                activeJobs,
-                ...peek,
-              };
-            }
-            await delay(sleepMs, signal);
+            const capMs = Math.min(pollSliceMs, Math.max(10, effectiveGraceMs - elapsedIdle));
+            const expired = await sleepForSlice(capMs, returnJobsRunning);
+            if (expired) return expired;
             continue;
           }
         } else {
-          const sleepMs = Math.min(pollSliceMs, Math.max(0, deadlineMs - Date.now()));
-          if (sleepMs <= 0) {
-            return {
-              status: 'running',
-              waitingOn: 'jobs',
-              sessionId,
-              cursor: Number(agent.session?.seq ?? 0) - 1,
-              activeJobs,
-              ...peek,
-            };
-          }
-          await delay(sleepMs, signal);
+          resetJobIdle();
+          const expired = await sleepForSlice(pollSliceMs, returnJobsRunning);
+          if (expired) return expired;
           continue;
         }
+      } else {
+        resetJobIdle();
       }
 
       const seqBeforeSettle = agent.session?.seq;
@@ -1569,7 +1669,8 @@ export async function createBridgeServer(ctx, options = {}) {
         settledInbox ||
         agent.status !== 'idle' ||
         (settledJobs.length > 0 && jobsWarnings.length === 0) ||
-        agent.session?.seq !== seqBeforeSettle
+        agent.session?.seq !== seqBeforeSettle ||
+        inspectActiveGoal(ctx, agent)?.drivable
       ) {
         continue;
       }
@@ -1631,6 +1732,7 @@ export async function createBridgeServer(ctx, options = {}) {
     );
     const watcherAc = new AbortController();
     activeWatchers.set(sessionId, watcherAc);
+    const idleState = { jobsIdleSince: null, jobsIdleSeq: null, jobsSignature: null };
 
     void (async () => {
       try {
@@ -1640,6 +1742,7 @@ export async function createBridgeServer(ctx, options = {}) {
             maxMessages: 50,
             timeoutMs: 120000,
             signal: watcherAc.signal,
+            idleState,
           });
           if (!result || disposed || watcherAc.signal.aborted) break;
           if (result.status === 'running') continue;
@@ -1769,6 +1872,21 @@ export async function createBridgeServer(ctx, options = {}) {
     }
   }
 
+  async function resolveSessionAgent(sessionId) {
+    const live = ctx.agents.get(sessionId);
+    if (live) return { agent: live };
+    const found = await ctx.sessionController.resolveAgent(sessionId);
+    if (!found || 'error' in found || !found.agent) {
+      return {
+        error: {
+          code: found?.error?.code || 'SESSION_NOT_FOUND',
+          message: found?.error?.message || `Session "${sessionId}" not found`,
+        },
+      };
+    }
+    return { agent: found.agent };
+  }
+
   async function handleReviewMessages(req, res) {
     const body = await readJsonBody(req);
     const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
@@ -1776,27 +1894,91 @@ export async function createBridgeServer(ctx, options = {}) {
     const afterSeq = Number.isSafeInteger(body.afterSeq) ? body.afterSeq : -1;
     const maxMessages = Number.isSafeInteger(body.maxMessages) && body.maxMessages > 0 ? body.maxMessages : 50;
 
-    let agent = ctx.agents.get(sessionId);
-    if (!agent) {
-      const found = await ctx.sessionController.resolveAgent(sessionId);
-      if ('error' in found) {
-        return sendJson(res, 404, {
-          ok: false,
-          code: found.error?.code || 'SESSION_NOT_FOUND',
-          error: found.error?.message || `Session "${sessionId}" not found`,
-        });
-      }
-      agent = found.agent;
+    const resolved = await resolveSessionAgent(sessionId);
+    if (resolved.error) {
+      return sendJson(res, 404, { ok: false, code: resolved.error.code, error: resolved.error.message });
     }
+    const { agent } = resolved;
 
+    const activeGoal = inspectActiveGoal(ctx, agent);
+    const agentRunning = agent.status === 'running';
     const extracted = extractMessagesFromSession(agent, afterSeq, maxMessages);
     return sendJson(res, 200, {
       ok: true,
       sessionId,
       cursor: Number(agent.session?.seq ?? 0) - 1,
-      running: agent.status === 'running',
+      agentRunning,
+      running: agentRunning || Boolean(activeGoal?.drivable),
+      activeGoal,
+      watcherActive: activeWatchers.has(sessionId),
+      watcherState: persistedWatchers[sessionId]?.state ?? null,
+      hasCallback: Boolean(sessionCallbacks.get(sessionId)),
+      pendingDelivery: pendingDeliveryRetries.has(sessionId),
       activeJobs: listActiveJobs(ctx, sessionId),
       ...extracted,
+    });
+  }
+
+  async function handleReviewWatch(req, res) {
+    const body = await readJsonBody(req);
+    const sessionId = typeof body.sessionId === 'string' ? body.sessionId.trim() : '';
+    if (!sessionId) return sendJson(res, 400, { ok: false, code: 'BAD_REQUEST', error: 'sessionId is required' });
+    const validatedCallback = validateLoopbackCallback(body.callback);
+    const effectiveCallback = validatedCallback || sessionCallbacks.get(sessionId) || null;
+    if (!effectiveCallback) {
+      return sendJson(res, 400, {
+        ok: false,
+        code: 'BAD_REQUEST',
+        error: 'callback is required when no callback is registered for this session',
+      });
+    }
+
+    const resolved = await resolveSessionAgent(sessionId);
+    if (resolved.error) {
+      return sendJson(res, 404, { ok: false, code: resolved.error.code, error: resolved.error.message });
+    }
+    const { agent } = resolved;
+
+    managedSessions.add(sessionId);
+    rememberCallbackToken(effectiveCallback);
+    sessionCallbacks.set(sessionId, effectiveCallback);
+
+    const activeGoal = inspectActiveGoal(ctx, agent);
+    const activeJobs = listActiveJobs(ctx, sessionId);
+    const cursor = Number(agent.session?.seq ?? 0) - 1;
+
+    if (activeWatchers.has(sessionId) && body.force !== true) {
+      if (validatedCallback && persistedWatchers[sessionId]?.state === 'watching') {
+        upsertPersistedWatcher(sessionId, {
+          afterSeq: persistedWatchers[sessionId].afterSeq,
+          callback: effectiveCallback,
+          state: 'watching',
+        });
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        sessionId,
+        alreadyWatching: true,
+        pushRegistered: true,
+        watcherActive: true,
+        activeGoal,
+        activeJobs,
+        cursor,
+      });
+    }
+
+    const watchAfterSeq = Number.isSafeInteger(body.afterSeq) ? body.afterSeq : cursor;
+    startPushWatcher(sessionId, { afterSeq: watchAfterSeq, callback: effectiveCallback });
+    return sendJson(res, 200, {
+      ok: true,
+      sessionId,
+      alreadyWatching: false,
+      pushRegistered: true,
+      watcherActive: true,
+      afterSeq: watchAfterSeq,
+      activeGoal,
+      activeJobs,
+      cursor,
     });
   }
 
@@ -2075,6 +2257,7 @@ export async function createBridgeServer(ctx, options = {}) {
       if (req.method === 'POST' && reqUrl.pathname === '/review/wait') return await handleReviewWait(req, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/respond') return await handleReviewRespond(req, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/messages') return await handleReviewMessages(req, res);
+      if (req.method === 'POST' && reqUrl.pathname === '/review/watch') return await handleReviewWatch(req, res);
       if (req.method === 'POST' && reqUrl.pathname === '/review/cancel') return await handleReviewCancel(req, res);
 
       return sendJson(res, 404, { ok: false, code: 'NOT_FOUND', error: `Unknown route ${req.method} ${reqUrl.pathname}` });
